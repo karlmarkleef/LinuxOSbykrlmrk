@@ -1,6 +1,6 @@
 # Contributing
 
-Mark Linux is in Phase 0. Keep changes small and update docs/DEVELOPMENT_STATUS.md at each phase boundary.
+Mark Linux is in Phase 'I don't know". Keep changes small and update docs/DEVELOPMENT_STATUS.md at each phase boundary.
 
 ## Before changing files
 
