@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly Restic Deep Verification Timer
+Requires=mark-backup-verify-weekly.service
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=2h
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target

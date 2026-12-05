@@ -1,0 +1,27 @@
+[Unit]
+Description=Daily Restic Backup
+Documentation=man:mark-backup(1)
+After=network-online.target
+Wants=network-online.target
+Requires=mark-backup@.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mark-backup backup daily
+EnvironmentFile=-/etc/mark/backup.env
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mark/backup /mnt/backup /etc/mark
+
+# Resource limits
+MemoryMax=2G
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target

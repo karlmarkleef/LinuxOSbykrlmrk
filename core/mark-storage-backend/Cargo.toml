@@ -1,0 +1,34 @@
+[package]
+name = "mark-storage-backend"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Controlled storage operations for Mark Linux (LVM Thin, GPT, filesystems)"
+
+[lib]
+name = "mark_storage_backend"
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+anyhow = { workspace = true }
+bitflags = { workspace = true }
+nix = { workspace = true }
+libc = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { workspace = true, features = ["v4", "serde", "fast-rng"] }
+
+# Project dependencies
+mark-lvm-allocation = { path = "../mark-lvm-allocation" }
+mark-system-backend = { path = "../../shared/system-backend" }
+
+# Testing
+#[dev-dependencies]
+tempfile = "3"
+pretty_assertions = "1"

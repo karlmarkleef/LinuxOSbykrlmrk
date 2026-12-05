@@ -1,0 +1,12 @@
+[Unit]
+Description=Weekly Restic Backup Timer
+Requires=mark-backup-weekly.service
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=1h
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target

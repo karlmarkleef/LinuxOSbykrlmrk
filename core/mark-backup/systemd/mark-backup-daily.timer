@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Restic Backup Timer
+Requires=mark-backup-daily.service
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30m
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target

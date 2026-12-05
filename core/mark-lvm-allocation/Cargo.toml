@@ -1,0 +1,18 @@
+[package]
+name = "mark-lvm-allocation"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Dynamic LVM Thin allocation engine for Mark Linux storage"
+
+[lib]
+name = "mark_lvm_allocation"
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+
+# Safe command execution
+mark-system-backend = { path = "../../shared/system-backend" }

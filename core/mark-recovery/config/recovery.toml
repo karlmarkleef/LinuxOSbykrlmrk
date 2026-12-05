@@ -1,0 +1,49 @@
+# Mark Linux Recovery Environment Configuration
+# This file should be installed to /etc/mark/recovery.toml
+
+[recovery]
+# Volume Group name
+vg_name = "mark-vg"
+
+# Thin pool name
+thin_pool = "mark-pool"
+
+# Origin LV name (main root filesystem)
+origin_lv = "lv-root"
+
+# Recovery LV name
+recovery_lv = "lv-recovery"
+
+[tools]
+# LVM command path
+lvm = "/sbin/lvm"
+
+# fsck.ext4 path
+fsck = "/sbin/fsck.ext4"
+
+# restic binary path
+restic = "/usr/bin/restic"
+
+[rollback]
+# Operation timeout in seconds
+timeout_seconds = 300
+
+# Poll interval in seconds
+poll_interval_seconds = 5
+
+# Maximum retries
+max_retries = 3
+
+[diagnostics]
+# Output directory for diagnostics
+output_dir = "/var/lib/mark/recovery/exports"
+
+# Include logs in export
+include_logs = true
+
+# Include journal in export
+include_journal = true
+
+[backup]
+# Default backup repository
+default_repo = "/mnt/backup"

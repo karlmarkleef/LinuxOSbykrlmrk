@@ -1,0 +1,171 @@
+#!/bin/sh
+# Mark Linux Initramfs initialization
+# Boots either the Live Installer or Recovery environment from the ISO.
+
+log() {
+    echo "[INITRAMFS] $*" >/dev/console 2>/dev/null || echo "[INITRAMFS] $*"
+}
+
+log "Starting Mark Linux initramfs..."
+log "PID=$$ PATH=$PATH"
+
+# Set PATH so commands like switch_root, mount, losetup can be found
+export PATH=/usr/bin:/usr/sbin:/bin:/sbin
+log "PATH=$PATH"
+
+# Mount essential filesystems
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sysfs /sys 2>/dev/null || true
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mkdir -p /run
+
+# Read kernel command line
+CMDLINE=$(cat /proc/cmdline 2>/dev/null || echo "")
+log "kernel cmdline: $CMDLINE"
+
+archisobasedir=""
+arch=x86_64
+recovery_mode=0
+live_installer=0
+rootdelay=30
+
+for arg in $CMDLINE; do
+    case "$arg" in
+        archisobasedir=*) archisobasedir="${arg#archisobasedir=}" ;;
+        arch=*) arch="${arg#arch=}" ;;
+        recovery=1) recovery_mode=1 ;;
+        live-installer) live_installer=1 ;;
+        rootdelay=*) rootdelay="${arg#rootdelay=}" ;;
+    esac
+done
+
+if [ -z "$archisobasedir" ]; then
+    archisobasedir="/marklinux"
+fi
+
+log "archisobasedir=$archisobasedir arch=$arch recovery_mode=$recovery_mode live_installer=$live_installer"
+
+# Wait for devices to settle
+sleep 3
+
+# Verify required commands exist
+for cmd in mount losetup lsblk umount sh chroot; do
+    if command -v "$cmd" >/dev/null 2>&1; then
+        log "command found: $cmd -> $(command -v $cmd)"
+    else
+        log "ERROR: required command not found: $cmd"
+    fi
+done
+
+# Find the ISO/CDROM device containing the recovery payload
+ISO_DEV=""
+log "ISO device discovery started"
+
+for dev in $(lsblk -no PATH,TYPE 2>/dev/null | awk '$2=="rom" {print $1}'); do
+    if [ -b "$dev" ]; then
+        log "Checking optical device: $dev"
+        if mount -t iso9660 -o ro "$dev" /mnt 2>/dev/null; then
+            if [ -f "/mnt${archisobasedir}/${arch}/airootfs.sfs" ]; then
+                ISO_DEV="$dev"
+                log "ISO device discovered: $dev"
+                break
+            fi
+            umount /mnt 2>/dev/null || true
+        fi
+    fi
+done
+
+# Also check regular block devices
+if [ -z "$ISO_DEV" ]; then
+    for dev in $(lsblk -no PATH,TYPE 2>/dev/null | awk '$2=="part" {print $1}'); do
+        if [ -b "$dev" ]; then
+            log "Checking partition: $dev"
+            if mount -t iso9660 -o ro "$dev" /mnt 2>/dev/null; then
+                if [ -f "/mnt${archisobasedir}/${arch}/airootfs.sfs" ]; then
+                    ISO_DEV="$dev"
+                    log "ISO device discovered: $dev"
+                    break
+                fi
+                umount /mnt 2>/dev/null || true
+            fi
+        fi
+    done
+fi
+
+if [ -z "$ISO_DEV" ]; then
+    log "ERROR: Could not find recovery payload on any device"
+    log "Dropping to emergency shell..."
+    exec /bin/sh
+fi
+
+# Create mount point for recovery payload
+mkdir -p /run/archiso/bootmnt
+if ! mount -t iso9660 -o ro "$ISO_DEV" /run/archiso/bootmnt 2>/dev/null; then
+    log "ERROR: Failed to mount ISO device"
+    log "Dropping to emergency shell..."
+    exec /bin/sh
+fi
+
+# Find the squashfs image
+SQUASHFS_IMG="/run/archiso/bootmnt${archisobasedir}/${arch}/airootfs.sfs"
+if [ ! -f "$SQUASHFS_IMG" ]; then
+    log "ERROR: Squashfs image not found at $SQUASHFS_IMG"
+    log "Dropping to emergency shell..."
+    exec /bin/sh
+fi
+
+log "Live squashfs located: $SQUASHFS_IMG"
+
+# Set up loop device for squashfs
+LOOP_DEV=$(losetup --find --show --read-only "$SQUASHFS_IMG" 2>/dev/null)
+if [ -z "$LOOP_DEV" ]; then
+    log "ERROR: Failed to set up loop device for squashfs"
+    log "Dropping to emergency shell..."
+    exec /bin/sh
+fi
+log "Loop device: $LOOP_DEV"
+
+# Create mount point for recovery root
+mkdir -p /run/archiso/airootfs
+if ! mount -t squashfs -o ro "$LOOP_DEV" /run/archiso/airootfs 2>/dev/null; then
+    log "ERROR: Failed to mount squashfs"
+    losetup -d "$LOOP_DEV" 2>/dev/null || true
+    log "Dropping to emergency shell..."
+    exec /bin/sh
+fi
+log "Live root mount completed: /run/archiso/airootfs"
+
+# Verify target init exists in the mounted root
+if [ ! -x "/run/archiso/airootfs/usr/lib/systemd/systemd" ]; then
+    log "ERROR: target init not found or not executable: /run/archiso/airootfs/usr/lib/systemd/systemd"
+    log "Dropping to emergency shell..."
+    exec /bin/sh
+fi
+log "target init verified: /run/archiso/airootfs/usr/lib/systemd/systemd"
+
+# Verify switch_root executable
+SWITCH_ROOT_BIN=$(command -v switch_root)
+log "switch_root executable resolved: $SWITCH_ROOT_BIN"
+
+# Set library path for systemd shared libraries in the new root
+export LD_LIBRARY_PATH=/usr/lib/systemd:/lib64:/lib
+log "LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
+
+# Switch to target rootfs
+log "Switching to target rootfs..."
+log "chroot invocation started"
+if [ "$recovery_mode" = "1" ]; then
+    log "Starting Mark Linux Recovery..."
+    exec chroot /run/archiso/airootfs /usr/lib/systemd/systemd || {
+        log "ERROR: chroot to target rootfs failed"
+        exec /bin/sh
+    }
+else
+    log "Starting Mark Linux Installer..."
+    exec chroot /run/archiso/airootfs /usr/lib/systemd/systemd || {
+        log "ERROR: chroot to target rootfs failed"
+        exec /bin/sh
+    }
+fi

@@ -1,0 +1,11 @@
+[package]
+name = "mark-wallpaper-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Wallpaper management backend for Mark Linux"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mark-system-backend = { path = "../../shared/system-backend" }

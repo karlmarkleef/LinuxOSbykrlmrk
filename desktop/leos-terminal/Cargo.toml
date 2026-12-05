@@ -1,0 +1,13 @@
+[package]
+name = "leos-terminal"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LEOS Terminal — PTY-backed GTK4 terminal for Mark Linux"
+
+[dependencies]
+gtk4 = { workspace = true, features = ["v4_10"] }
+glib = { workspace = true }
+libc = { workspace = true }
+vte = "0.13"
+leos-design = { path = "../leos-design" }

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LEOS Paint
+GenericName=Paint
+Comment=Create and edit images
+Exec=leos-paint %F
+Icon=leos-paint-symbolic
+Terminal=false
+Categories=Graphics;2DGraphics;RasterGraphics;GTK;
+MimeType=image/png;image/jpeg;image/bmp;image/webp;image/x-portable-pixmap;image/x-portable-bitmap;image/x-tga;image/x-xcf;
+StartupNotify=true
+Keywords=Paint;Drawing;Image;Graphics;Editor;

@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "mai-core",
+    "mai-window-bridge",
+    "mai-input-bridge",
+    "mai-graphics-bridge",
+    "mai-clipboard-bridge",
+    "mai-notification-bridge",
+    "mai-audio-bridge",
+    "mai-android-runtime",
+    "mai-package-manager",
+    "mai-security-manager",
+    "mai-android-platform",
+    "apk-installer",
+]
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full", "macros", "rt-multi-thread"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["codec", "io"] }
+anyhow = "1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = { version = "0.1", features = ["std"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+futures = "0.3"
+async-trait = "0.1"
+bytes = "1"
+smallvec = "1"
+parking_lot = "0.12"
+once_cell = "1"
+uuid = { version = "1", features = ["v4", "serde", "fast-rng"] }
+bitflags = { version = "2", features = ["serde"] }
+nix = { version = "0.28", features = ["fs", "process"] }
+libc = "0.2"
+libloading = "0.8"
+
+# Wayland
+wayland-client = { version = "0.30" }
+wayland-protocols = { version = "0.30", features = ["unstable", "client"] }
+wayland-backend = "0.3"
+smithay-client-toolkit = "0.15"
+
+# MAI Window Bridge
+mai-window-bridge = { path = "mai-window-bridge" }
+mai-graphics-bridge = { path = "mai-graphics-bridge" }
+mai-core = { path = "mai-core" }
+mai-input-bridge = { path = "mai-input-bridge" }
+mai-audio-bridge = { path = "mai-audio-bridge" }
+mai-android-platform = { path = "mai-android-platform" }
+
+# Android
+android-system-properties = { version = "0.1", package = "android_system_properties" }
+
+# Graphics
+ash = { version = "0.37", features = ["libloading"] }
+gbm = "0.11"
+drm = "0.1"
+egl = { version = "6", package = "khronos-egl" }
+# gles = { version = "6", package = "khronos-gles" }  # not available on crates.io
+
+# Testing
+#[workspace.dev-dependencies]
+tempfile = "3"
+pretty_assertions = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.test]
+opt-level = 0
+debug = true

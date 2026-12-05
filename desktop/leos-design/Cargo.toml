@@ -1,0 +1,10 @@
+[package]
+name = "leos-design"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LEOS design tokens and reusable GTK4 components for Mark Linux"
+
+[dependencies]
+gtk4 = { workspace = true, features = ["v4_10"] }
+glib = { workspace = true }

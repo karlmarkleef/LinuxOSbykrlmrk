@@ -1,0 +1,2 @@
+cd /mnt/h/LinuxOSbykrlmrk/core/mark-recovery-usb/src/
+grep "libc.so.6\|ld-linux\|lib/x86_64-linux-gnu\|lib/x86_64-linux-gnu/libc.so.6\|lib/x86_64-linux-gnu/ld-linux-x86-64.so.2\|lib/x86_64-linux-gnu/" kernel.rs

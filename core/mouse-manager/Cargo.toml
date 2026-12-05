@@ -1,0 +1,11 @@
+[package]
+name = "mark-mouse-manager"
+version = "0.1.0"
+edition = "2024"
+description = "Mouse settings persistence backend for Mark Linux"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mark-system-backend = { path = "../../shared/system-backend" }

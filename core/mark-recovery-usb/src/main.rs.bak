@@ -1,0 +1,647 @@
+//! Mark Linux Recovery USB Image Generator CLI.
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use tracing_subscriber::{EnvFilter, fmt};
+
+use mark_recovery_usb::{
+    bootloader,
+    config::RecoveryUsbConfig,
+    error::{RecoveryUsbError, RecoveryUsbResult},
+    filesystem, image, iso, kernel,
+    output::{OutputFormat, OutputHandler},
+    partition, populate, validation,
+};
+
+/// Mark Linux Recovery USB Image Generator.
+#[derive(Parser, Debug)]
+#[command(
+    name = "mark-recovery-usb",
+    version,
+    about = "Mark Linux Recovery USB Image Generator"
+)]
+struct Cli {
+    /// Output as JSON
+    #[arg(long, global = true)]
+    json: bool,
+
+    /// Verbose logging
+    #[arg(long, global = true)]
+    verbose: bool,
+
+    /// Dry run (simulate without executing)
+    #[arg(long, global = true)]
+    dry_run: bool,
+
+    /// Config file path
+    #[arg(long, global = true)]
+    config: Option<String>,
+
+    /// Subcommand
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Build recovery USB image
+    Build(BuildArgs),
+
+    /// Validate image
+    Validate(ValidateArgs),
+
+    /// Create ISO from image
+    Iso(IsoArgs),
+
+    /// Write image to USB device
+    WriteUsb(WriteUsbArgs),
+
+    /// Show configuration
+    Config(ConfigArgs),
+}
+
+#[derive(clap::Args, Debug)]
+struct BuildArgs {
+    /// Override image size in GB
+    #[arg(long)]
+    size_gb: Option<u64>,
+
+    /// Override EFI partition size in MB
+    #[arg(long)]
+    efi_size_mb: Option<u64>,
+
+    /// Override recovery partition size in GB
+    #[arg(long)]
+    recovery_size_gb: Option<u64>,
+
+    /// Override persistence partition size in GB
+    #[arg(long)]
+    persistence_size_gb: Option<u64>,
+
+    /// Kernel path
+    #[arg(long)]
+    kernel: Option<String>,
+
+    /// Initramfs path
+    #[arg(long)]
+    initramfs: Option<String>,
+
+    /// Output directory
+    #[arg(long)]
+    output_dir: Option<String>,
+
+    /// Run QEMU UEFI test after build
+    #[arg(long)]
+    qemu_uefi_test: bool,
+
+    /// Run QEMU BIOS test after build
+    #[arg(long)]
+    qemu_bios_test: bool,
+
+    /// Dry run
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ValidateArgs {
+    /// Image file to validate
+    #[arg(long)]
+    image: Option<String>,
+
+    /// Run QEMU UEFI test
+    #[arg(long)]
+    qemu_uefi_test: bool,
+
+    /// Run QEMU BIOS test
+    #[arg(long)]
+    qemu_bios_test: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct IsoArgs {
+    /// Image file to convert
+    #[arg(long)]
+    image: Option<String>,
+
+    /// Output ISO path
+    #[arg(long)]
+    output: Option<String>,
+
+    /// Create hybrid ISO (UEFI + BIOS)
+    #[arg(long)]
+    hybrid: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct WriteUsbArgs {
+    /// Image file to write
+    #[arg(long)]
+    image: Option<String>,
+
+    /// Target device (e.g., /dev/sdb)
+    #[arg(long)]
+    device: String,
+
+    /// Force write without confirmation
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct ConfigArgs {
+    /// Show default config
+    #[arg(long)]
+    show_default: bool,
+
+    /// Save default config to file
+    #[arg(long)]
+    save: Option<String>,
+}
+
+fn main() -> RecoveryUsbResult<()> {
+    let cli = Cli::parse();
+
+    // Initialize tracing
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    fmt().with_env_filter(filter).init();
+
+    // Load configuration
+    let mut config = if let Some(ref config_path) = cli.config {
+        RecoveryUsbConfig::load(std::path::Path::new(config_path))?
+    } else {
+        RecoveryUsbConfig::load_default()?
+    };
+
+    // Override config with CLI args
+    apply_cli_overrides(&mut config, &cli);
+
+    // Create output handler
+    let output_format = if cli.json {
+        OutputFormat::Json
+    } else {
+        OutputFormat::Human
+    };
+    let handler = OutputHandler::new(output_format);
+
+    if cli.verbose {
+        handler.message("Verbose mode enabled");
+    }
+
+    if cli.dry_run {
+        handler.message("Dry run mode enabled - no changes will be made");
+    }
+
+    // Execute command - use block_on for async functions
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    let result = rt.block_on(async {
+        match cli.command {
+            Command::Build(args) => run_build(args, &config, &handler).await,
+            Command::Validate(args) => run_validate(args, &config, &handler).await,
+            Command::Iso(args) => run_iso(args, &config, &handler).await,
+            Command::WriteUsb(args) => run_write_usb(args, &config, &handler).await,
+            Command::Config(args) => run_config(args, &config, &handler),
+        }
+    });
+
+    if let Err(e) = result {
+        handler.error(&e.to_string());
+        std::process::exit(1);
+    }
+
+    Ok(())
+}
+
+fn apply_cli_overrides(config: &mut RecoveryUsbConfig, cli: &Cli) {
+    match &cli.command {
+        Command::Build(args) => {
+            if let Some(size) = args.size_gb {
+                config.image.size_gb = size;
+            }
+            if let Some(size) = args.efi_size_mb {
+                config.partition.efi_size_mb = size;
+            }
+            if let Some(size) = args.recovery_size_gb {
+                config.partition.recovery_size_gb = size;
+            }
+            if let Some(size) = args.persistence_size_gb {
+                config.partition.persistence_size_gb = size;
+            }
+            if let Some(kernel) = &args.kernel {
+                config.kernel.kernel_path = PathBuf::from(kernel);
+            }
+            if let Some(initramfs) = &args.initramfs {
+                config.kernel.initramfs_path = PathBuf::from(initramfs);
+            }
+            if let Some(dir) = &args.output_dir {
+                config.image.output_dir = PathBuf::from(dir);
+            }
+            if args.qemu_uefi_test {
+                config.validation.qemu_uefi_test = true;
+            }
+            if args.qemu_bios_test {
+                config.validation.qemu_bios_test = true;
+            }
+        }
+        Command::Validate(args) => {
+            if args.qemu_uefi_test {
+                config.validation.qemu_uefi_test = true;
+            }
+            if args.qemu_bios_test {
+                config.validation.qemu_bios_test = true;
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn run_build(
+    args: BuildArgs,
+    config: &RecoveryUsbConfig,
+    handler: &OutputHandler,
+) -> RecoveryUsbResult<()> {
+    handler.message("Building Mark Linux Recovery USB image...");
+
+    if args.dry_run {
+        handler.message("Dry run mode - skipping actual build");
+        return Ok(());
+    }
+
+    // Build the image
+    build_image(config, handler).await?;
+
+    handler.message("Build completed successfully!");
+    Ok(())
+}
+
+async fn build_image(config: &RecoveryUsbConfig, handler: &OutputHandler) -> RecoveryUsbResult<()> {
+    // Create image
+    handler.message("Creating sparse image...");
+    image::create_sparse_image(&config.image)?;
+
+    // Create partitions
+    handler.message("Creating partitions...");
+    let image_path = image::image_path(&config.image);
+    partition::create_partition_table(&image_path, &config.partition)?;
+
+    // Setup loop device
+    handler.message("Setting up loop device...");
+    let loop_dev = setup_loop_device(&image_path)?;
+
+    // Format partitions
+    handler.message("Formatting partitions...");
+    filesystem::format_all_partitions(&std::path::PathBuf::from(&loop_dev), &config.filesystem)?;
+
+    // Mount partitions
+    handler.message("Mounting partitions...");
+    let (efi_mount, recovery_mount, persistence_mount) = mount_partitions(&loop_dev)?;
+
+    // Install GRUB
+    handler.message("Installing GRUB2...");
+    let recovery_uuid = partition::get_partition_uuid(&image_path, 2)?;
+    bootloader::install_grub(
+        &PathBuf::from(format!("{}p1", loop_dev)),
+        &PathBuf::from(format!("{}p2", loop_dev)),
+        &image_path,
+        &config.bootloader,
+        &recovery_uuid,
+        &config.kernel,
+    )?;
+
+    // Find and copy kernel artifacts
+    handler.message("Copying kernel artifacts...");
+    let artifacts = kernel::find_kernel_artifacts(&config.kernel)?;
+    kernel::copy_kernel_artifacts(&artifacts, &PathBuf::from("/mnt/usb-recovery"))?;
+
+    // Populate recovery partition
+    handler.message("Populating recovery partition...");
+    populate::populate_recovery_partition(
+        &PathBuf::from("/mnt/usb-recovery"),
+        &config.population,
+        &config.bootloader,
+        &config.filesystem,
+    )?;
+
+    // Unmount
+    handler.message("Unmounting partitions...");
+    unmount_partitions(&efi_mount, &recovery_mount, &persistence_mount)?;
+
+    // Detach loop device
+    detach_loop_device(&loop_dev)?;
+
+    // Validate
+    handler.message("Validating image...");
+    validation::validate_image(&config.image)?;
+
+    // Generate checksums
+    handler.message("Generating checksums...");
+    image::generate_sha256_file(&config.image)?;
+
+    if config.output.xz_compress {
+        handler.message("Compressing image...");
+        image::compress_image(&config.image, &config.output)?;
+        image::generate_compressed_sha256(&config.image)?;
+    }
+
+    if config.output.gpg_sign {
+        handler.message("Generating GPG signature...");
+        image::generate_signature(&config.image, &config.output)?;
+    }
+
+    handler.message("Build completed successfully!");
+    Ok(())
+}
+
+fn setup_loop_device(image_path: &std::path::Path) -> RecoveryUsbResult<String> {
+    use std::process::Command;
+
+    let output = Command::new("losetup")
+        .arg("-f")
+        .arg("--show")
+        .arg("-P")
+        .arg(image_path)
+        .output()
+        .context("Failed to setup loop device")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RecoveryUsbError::CommandExecution(format!(
+            "losetup failed: {}",
+            stderr
+        )));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn mount_partitions(
+    loop_dev: &str,
+) -> RecoveryUsbResult<(tempfile::TempDir, tempfile::TempDir, tempfile::TempDir)> {
+    use std::process::Command;
+    use tempfile::tempdir;
+
+    let efi_mount = tempfile::tempdir()?;
+    let recovery_mount = tempfile::tempdir()?;
+    let persistence_mount = tempfile::tempdir()?;
+
+    let efi_part = format!("{}p1", loop_dev);
+    let recovery_part = format!("{}p2", loop_dev);
+    let persistence_part = format!("{}p3", loop_dev);
+
+    let output = Command::new("mount")
+        .arg(&efi_part)
+        .arg(efi_mount.path())
+        .output()
+        .context("Failed to mount EFI partition")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RecoveryUsbError::CommandExecution(format!(
+            "Failed to mount EFI partition: {}",
+            stderr
+        )));
+    }
+
+    let output = Command::new("mount")
+        .arg(&recovery_part)
+        .arg(recovery_mount.path())
+        .output()
+        .context("Failed to mount recovery partition")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RecoveryUsbError::CommandExecution(format!(
+            "Failed to mount recovery partition: {}",
+            stderr
+        )));
+    }
+
+    let output = Command::new("mount")
+        .arg(&persistence_part)
+        .arg(persistence_mount.path())
+        .output()
+        .context("Failed to mount persistence partition")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RecoveryUsbError::CommandExecution(format!(
+            "Failed to mount persistence partition: {}",
+            stderr
+        )));
+    }
+
+    Ok((efi_mount, recovery_mount, persistence_mount))
+}
+
+fn unmount_partitions(
+    efi_mount: &tempfile::TempDir,
+    recovery_mount: &tempfile::TempDir,
+    persistence_mount: &tempfile::TempDir,
+) -> RecoveryUsbResult<()> {
+    use std::process::Command;
+
+    Command::new("umount").arg(efi_mount.path()).output().ok();
+    Command::new("umount")
+        .arg(recovery_mount.path())
+        .output()
+        .ok();
+    Command::new("umount")
+        .arg(persistence_mount.path())
+        .output()
+        .ok();
+
+    Ok(())
+}
+
+fn detach_loop_device(loop_dev: &str) -> RecoveryUsbResult<()> {
+    use std::process::Command;
+
+    let output = Command::new("losetup")
+        .arg("-d")
+        .arg(loop_dev)
+        .output()
+        .context("Failed to detach loop device")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RecoveryUsbError::CommandExecution(format!(
+            "Failed to detach loop device: {}",
+            stderr
+        )));
+    }
+
+    Ok(())
+}
+
+async fn run_validate(
+    args: ValidateArgs,
+    config: &RecoveryUsbConfig,
+    handler: &OutputHandler,
+) -> RecoveryUsbResult<()> {
+    let image_path = args
+        .image
+        .map(PathBuf::from)
+        .unwrap_or_else(|| image::image_path(&config.image));
+
+    handler.message(&format!("Validating image: {}", image_path.display()));
+
+    let mut validation_config = config.validation.clone();
+    validation_config.qemu_uefi_test = args.qemu_uefi_test;
+    validation_config.qemu_bios_test = args.qemu_bios_test;
+
+    validation::run_all_validations(&validation_config, &config.image)?;
+
+    handler.message("Validation passed!");
+    Ok(())
+}
+
+async fn run_iso(
+    args: IsoArgs,
+    config: &RecoveryUsbConfig,
+    handler: &OutputHandler,
+) -> RecoveryUsbResult<()> {
+    let image_path = args
+        .image
+        .map(PathBuf::from)
+        .unwrap_or_else(|| image::image_path(&config.image));
+
+    let output_path = args.output.map(PathBuf::from).unwrap_or_else(|| {
+        config
+            .image
+            .output_dir
+            .join(format!("{}.iso", config.image.name))
+    });
+
+    handler.message(&format!("Creating ISO from: {}", image_path.display()));
+
+    if args.hybrid {
+        iso::create_hybrid_iso(&config.image)?;
+    } else {
+        iso::create_iso_image(&config.image)?;
+    }
+
+    handler.message(&format!("ISO created: {}", output_path.display()));
+    Ok(())
+}
+
+async fn run_write_usb(
+    args: WriteUsbArgs,
+    config: &RecoveryUsbConfig,
+    handler: &OutputHandler,
+) -> RecoveryUsbResult<()> {
+    let image_path = args
+        .image
+        .map(PathBuf::from)
+        .unwrap_or_else(|| image::image_path(&config.image));
+
+    handler.message(&format!("Writing image to device: {}", args.device));
+
+    if !args.force {
+        // Safety checks
+        use std::process::Command;
+
+        if !std::path::Path::new(&args.device).exists() {
+            return Err(RecoveryUsbError::InvalidArguments(format!(
+                "Device {} does not exist",
+                args.device
+            )));
+        }
+
+        // Check if it's a system disk
+        let output = Command::new("lsblk")
+            .arg("-no")
+            .arg("NAME,SIZE,MODEL,SERIAL")
+            .arg(&args.device)
+            .output()
+            .context("Failed to get device info")?;
+
+        let info = String::from_utf8_lossy(&output.stdout);
+        handler.message(&format!("Target device: {}", args.device));
+        handler.message(&format!("Device info: {}", info.trim()));
+
+        // Triple confirmation
+        handler.message("⚠️  WARNING: This will DESTROY ALL DATA on the target device");
+        handler.message("Please confirm by typing 'YES' and the device path");
+
+        // In a real implementation, we would prompt for input
+        // For now, we'll just return an error asking for explicit confirmation
+        return Err(RecoveryUsbError::InvalidArguments(
+            "USB writing requires explicit confirmation. Use --force to bypass (NOT RECOMMENDED)"
+                .to_string(),
+        ));
+    }
+
+    // Write image
+    use std::process::Command;
+    let output = Command::new("dd")
+        .arg("if")
+        .arg(&image_path)
+        .arg("of")
+        .arg(&args.device)
+        .arg("bs=4M")
+        .arg("status=progress")
+        .arg("conv=fsync")
+        .output()
+        .context("Failed to execute dd")?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(RecoveryUsbError::CommandExecution(format!(
+            "dd failed: {}",
+            stderr
+        )));
+    }
+
+    // Verify
+    handler.message("Verifying write...");
+    let image_size = std::fs::metadata(&image_path)?.len();
+    let count = (image_size / (4 * 1024 * 1024)) + 1;
+    let output = Command::new("dd")
+        .arg("if")
+        .arg(&args.device)
+        .arg("of")
+        .arg("/tmp/verify.img")
+        .arg("bs=4M")
+        .arg(format!("count={}", count))
+        .output()
+        .context("Failed to execute verification dd")?;
+
+    if output.status.success() {
+        let output = Command::new("cmp")
+            .arg("-s")
+            .arg(&image_path)
+            .arg("/tmp/verify.img")
+            .output()
+            .context("Failed to execute cmp")?;
+
+        if output.status.success() {
+            handler.message("✅ Verification passed");
+        } else {
+            return Err(RecoveryUsbError::CommandExecution(
+                "Verification failed: data mismatch".to_string(),
+            ));
+        }
+    }
+
+    handler.message("✅ USB written successfully");
+    Ok(())
+}
+
+fn run_config(
+    args: ConfigArgs,
+    config: &RecoveryUsbConfig,
+    handler: &OutputHandler,
+) -> RecoveryUsbResult<()> {
+    if args.show_default {
+        let toml = toml::to_string_pretty(config)?;
+        handler.message(&toml);
+    }
+
+    if let Some(path) = args.save {
+        config.save(std::path::Path::new(&path))?;
+        handler.message(&format!("Configuration saved to: {}", path));
+    }
+
+    Ok(())
+}

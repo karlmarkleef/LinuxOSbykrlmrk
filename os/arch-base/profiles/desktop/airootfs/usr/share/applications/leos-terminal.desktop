@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Mark LEOS Terminal
+Comment=Mark Linux terminal with the LEOS design system
+Exec=leos-terminal
+Icon=utilities-terminal
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Mark Launcher
+Comment=Mark Linux application launcher
+Exec=mark-launcher
+Icon=start-here
+Terminal=false
+Type=Application
+Categories=System;

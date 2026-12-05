@@ -1,0 +1,35 @@
+# Restic exclude file for Mark Linux backups
+# This file should be installed to /etc/mark/backup/excludes.txt
+
+# Virtual filesystems
+/proc
+/sys
+/dev
+/run
+
+# Temporary files
+/tmp
+/var/tmp
+
+# Cache directories
+/var/cache
+/var/lib/docker
+
+# Mount points (avoid recursive backup)
+/mnt
+/media
+
+# Lost+found
+/lost+found
+
+# Temporary/cache files
+*.tmp
+*.cache
+*.log
+
+# Cache directories (recursive)
+/var/cache/*
+/var/lib/docker/*
+
+# Backup repository (avoid recursive backup)
+/mnt/backup

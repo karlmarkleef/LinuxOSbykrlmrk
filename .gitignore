@@ -1,0 +1,140 @@
+# Local build and generated data
+/target/
+/builds/archive/
+/builds/cache/
+/builds/iso/*
+!/builds/iso/.gitkeep
+/builds/packages/*
+!/builds/packages/.gitkeep
+/builds/installer/*
+!/builds/installer/.gitkeep
+/builds/logs/*
+!/builds/logs/.gitkeep
+/builds/artifacts/*
+!/builds/artifacts/.gitkeep
+/os/arch-base/profiles/desktop/airootfs/usr/local/bin/mark-hardware
+/tools/wsl-build/
+/dist/
+/tmp/
+/.cache/
+__pycache__/
+*.py[cod]
+
+# Secrets and local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# ======================
+# Virtual Machines
+# ======================
+*.vhdx
+*.vmdk
+*.vdi
+*.qcow2
+*.nvram
+*.vmsd
+*.vmxf
+*.vmem
+
+# VMware lock files
+*.lck
+*.lck/
+
+# ======================
+# ISO / Recovery Images
+# ======================
+*.iso
+*.img
+*.sfs
+
+# ======================
+# Archives
+# ======================
+*.zip
+*.7z
+*.tar
+*.tar.gz
+*.tar.xz
+*.tar.zst
+
+# ======================
+# Rust
+# ======================
+target/
+
+# ======================
+# Build Outputs
+# ======================
+build/
+builds/
+dist/
+release/
+
+# ======================
+# Temporary Files
+# ======================
+temp/
+tmp/
+cache/
+
+# ======================
+# Extracted Filesystems
+# ======================
+squashfs-root/
+
+# ======================
+# WSL
+# ======================
+tools/wsl-build/
+
+# ======================
+# Logs
+# ======================
+*.log
+
+# ======================
+# OS Files
+# ======================
+Thumbs.db
+.DS_Store
+
+# ======================
+# Python
+# ======================
+__pycache__/
+*.pyc
+
+# ======================
+# VS Code
+# ======================
+.vscode/
+
+# ======================
+# JetBrains
+# ======================
+.idea/
+
+os/arch-base/profiles/desktop/airootfs/etc/resolv.conf
+
+SekaiPop-main/
+
+os/arch-base/profiles/desktop/airootfs/etc/hosts
+os/arch-base/profiles/desktop/airootfs/etc/hostname
+os/arch-base/profiles/desktop/airootfs/etc/skel/.config/quickshell/
+# Linux symlinks hay gây lỗi trên Windows
+**/default.target
+**/resolv.conf
+
+# Bỏ toàn bộ systemd links
+**/etc/systemd/system/**
+
+# Linux rootfs runtime
+**/etc/skel/**
+
+# Nếu vẫn lỗi thì bỏ luôn rootfs build
+os/arch-base/profiles/desktop/airootfs/etc/

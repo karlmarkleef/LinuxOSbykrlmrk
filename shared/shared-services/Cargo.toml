@@ -1,0 +1,11 @@
+[package]
+name = "mark-shared-services"
+version = "0.1.0"
+edition = "2024"
+description = "Shared services for Mark Linux components"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mark-system-backend = { path = "../../shared/system-backend" }

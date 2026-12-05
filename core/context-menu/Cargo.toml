@@ -1,0 +1,8 @@
+[package]
+name = "mark-context-menu"
+version = "0.1.0"
+edition = "2024"
+description = "Context menu model for Mark Linux desktop"
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Mark Notification Center
+Comment=Mark Linux notification history and management
+Exec=leos-notification-center
+Icon=preferences-system-notifications
+Terminal=false
+Type=Application
+Categories=System;Utility;

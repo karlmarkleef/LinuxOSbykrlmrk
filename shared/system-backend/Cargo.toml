@@ -1,0 +1,8 @@
+[package]
+name = "mark-system-backend"
+version = "0.1.0"
+edition = "2024"
+description = "Shared system backend helpers for Mark Linux components"
+
+[lib]
+path = "src/lib.rs"

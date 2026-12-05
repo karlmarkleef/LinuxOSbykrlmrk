@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Mark Linux (Hyprland)
+Comment=Mark Linux Hyprland session with VMware-safe graphics fallback
+Exec=/usr/local/bin/mark-session
+Type=Application
+DesktopNames=Hyprland
+Keywords=marklinux;hyprland;wayland;compositor;

@@ -1,0 +1,17 @@
+[package]
+name = "mark-installer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Mark Linux graphical installer — LEOS frontend for the real install engine"
+repository = "https://github.com/marklinux/marklinux"
+categories = ["os", "installer", "gui"]
+keywords = ["mark-linux", "installer", "gtk4", "wayland"]
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+libc = "0.2"
+leos-design = { path = "../desktop/leos-design" }

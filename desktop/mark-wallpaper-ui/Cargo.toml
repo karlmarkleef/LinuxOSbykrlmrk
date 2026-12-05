@@ -1,0 +1,21 @@
+[package]
+name = "mark-wallpaper-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Mark Wallpaper - wallpaper management UI for Mark Linux"
+
+[lib]
+name = "mark_wallpaper_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mark-wallpaper"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+mark-wallpaper-manager = { path = "../../core/wallpaper-manager" }
+mark-system-backend = { path = "../../shared/system-backend" }
+leos-design = { path = "../leos-design" }

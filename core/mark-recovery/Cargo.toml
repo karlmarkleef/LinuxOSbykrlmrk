@@ -1,0 +1,40 @@
+[package]
+name = "mark-recovery"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Recovery environment for Mark Linux LVM Thin storage"
+
+[lib]
+name = "mark_recovery"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mark-recovery"
+path = "src/main.rs"
+
+[dependencies]
+# Workspace dependencies
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde", "fast-rng"] }
+clap = { workspace = true, features = ["derive"] }
+toml = { workspace = true }
+
+# Project dependencies
+mark-snapshot-manager = { path = "../mark-snapshot-manager" }
+mark-rollback-orchestrator = { path = "../mark-rollback-orchestrator" }
+mark-storage-backend = { path = "../mark-storage-backend" }
+mark-thin-pool-monitor = { path = "../mark-thin-pool-monitor" }
+mark-system-backend = { path = "../../shared/system-backend" }
+
+# Testing
+[dev-dependencies]
+tempfile = "3"
+pretty_assertions = "1"

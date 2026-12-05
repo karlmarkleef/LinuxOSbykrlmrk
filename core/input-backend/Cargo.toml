@@ -1,0 +1,11 @@
+[package]
+name = "mark-input-backend"
+version = "0.1.0"
+edition = "2024"
+description = "Input device configuration backend for Mark Linux"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+mark-system-backend = { path = "../../shared/system-backend" }

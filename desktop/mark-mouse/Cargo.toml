@@ -1,0 +1,15 @@
+[package]
+name = "mark-mouse"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Windows-like mouse interaction and context menus for Mark Linux"
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+gio = { workspace = true }
+mark-mouse-manager = { path = "../../core/mouse-manager" }
+mark-input-backend = { path = "../../core/input-backend" }
+mark-context-menu = { path = "../../core/context-menu" }
+mark-system-backend = { path = "../../shared/system-backend" }

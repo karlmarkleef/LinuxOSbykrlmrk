@@ -1,0 +1,24 @@
+[package]
+name = "mark-launcher"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Mark Launcher - Windows-like Start Menu / application launcher for Mark Linux"
+
+[lib]
+name = "mark_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mark-launcher"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+gio = { workspace = true }
+mark-system-backend = { path = "../../shared/system-backend" }
+leos-design = { path = "../leos-design" }
+
+[dev-dependencies]
+fastrand = "2.0"

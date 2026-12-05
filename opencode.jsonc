@@ -1,0 +1,111 @@
+// OpenCode v2 project configuration for Mark Linux.
+// Schema reference: https://opencode.ai/docs/config
+// Edit with care; invalid JSONC will prevent agent loading.
+
+{
+  // Official JSON Schema for OpenCode configuration.
+  "$schema": "https://opencode.ai/schema.json",
+
+  // Project identification.
+  "name": "mark-linux",
+  "description": "Mark Linux — a Linux-based operating system (Arch base, Hyprland, Rust).",
+
+  // Do not force a default model/provider here. Preserve the user's existing
+  // OpenCode model selection. Individual agents declare their own model in
+  // frontmatter (e.g. kilo/nvidia/nemotron-3.5-super-vl:free).
+  // "model": "kilo/nvidia/nemotron-3.5-super-vl:free",
+
+  // Project-level instructions loaded into every agent session.
+  // Paths are relative to the project root.
+  "instructions": [
+    ".opencode/instructions/mark-linux-agent-instructions.md"
+  ],
+
+  // Project-scoped agent definitions. Each agent is a Markdown file under
+  // .opencode/agents/ with YAML frontmatter (name, model, description).
+  // Agents are auto-discovered by OpenCode from this directory.
+  "agents": {
+    "directories": [
+      ".opencode/agents"
+    ]
+  },
+
+  // Project-scoped skills discovered from .opencode/skills/<name>/SKILL.md.
+  "skills": {
+    "directories": [
+      ".opencode/skills"
+    ]
+  },
+
+  // Project-local slash commands discovered from .opencode/commands/*.md.
+  "commands": {
+    "directories": [
+      ".opencode/commands"
+    ]
+  },
+
+  // MCP server integrations. Currently empty: no MCP server has been verified
+  // as safely installable and authenticator for this project. Add servers here
+  // only after verifying package names, commands, and authentication.
+  "mcp": {
+    "servers": {}
+  },
+
+  // Tool permissions. Read/project inspection is broadly allowed; write and
+  // destructive shell operations require explicit user approval.
+  "permissions": {
+    "default": "ask",
+    "allow": [
+      "read",
+      "grep",
+      "glob",
+      "shell:read-only"
+    ],
+    "deny": [
+      "shell:format-disk",
+      "shell:partition-disk",
+      "shell:rm-rf",
+      "shell:mkfs",
+      "shell:fdisk",
+      "shell:parted",
+      "git:push --force",
+      "git:push"
+    ]
+  },
+
+  // Watcher exclusions: do not index build artifacts, target dirs, VM disks,
+  // or package caches.
+  "watch": {
+    "exclude": [
+      "**/target/**",
+      "**/Cargo.lock",
+      "**/*.vmdk",
+      "**/*.vmx",
+      "**/*.vmxf",
+      "**/*.nvram",
+      "**/*.vmsd",
+      "**/node_modules/**",
+      "**/.git/**",
+      "MAI/VMs/**",
+      "temp/**",
+      "build/**",
+      "builds/**",
+      "logs/**"
+    ]
+  },
+
+  // Snapshot configuration: limit snapshot retention to avoid unbounded growth.
+  "snapshot": {
+    "maxAgeDays": 30,
+    "maxSnapshots": 50
+  },
+
+  // Formatter configuration for the Rust workspace.
+  "formatter": {
+    "default": "rustfmt",
+    "command": "cargo fmt --all -- --check"
+  },
+
+  // Do not enable experimental features by default.
+  "experimental": {}
+}

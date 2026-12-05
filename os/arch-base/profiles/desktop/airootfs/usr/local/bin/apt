@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""
+Mark Linux APT-compatible package manager interface.
+
+This script provides an APT-compatible command interface that translates
+APT commands to native Arch Linux package management operations (pacman,
+flatpak, etc.).
+
+This is a compatibility layer - it does NOT provide Debian/APT repositories
+or .deb packages. It translates APT commands to native Arch Linux package
+management operations.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+# Version
+__version__ = "0.2.0"
+
+# Colors for output
+class Colors:
+    RED = '\033[0;31m'
+    GREEN = '\033[0;32m'
+    YELLOW = '\033[1;33m'
+    BLUE = '\033[0;34m'
+    MAGENTA = '\033[0;35m'
+    CYAN = '\033[0;36m'
+    WHITE = '\033[1;37m'
+    RESET = '\033[0m'
+    BOLD = '\033[1m'
+    DIM = '\033[2m'
+
+    @classmethod
+    def disable(cls):
+        cls.RED = cls.GREEN = cls.YELLOW = cls.BLUE = cls.MAGENTA = cls.CYAN = cls.WHITE = cls.RESET = cls.BOLD = cls.DIM = ''
+
+# Check if stdout is a TTY for color support
+if not sys.stdout.isatty():
+    Colors.disable()
+
+# Backend detection
+class Backend:
+    def __init__(self):
+        self.has_pacman = shutil.which('pacman') is not None
+        self.has_flatpak = shutil.which('flatpak') is not None
+        self.has_yay = shutil.which('yay') is not None
+        self.has_paru = shutil.which('paru') is not None
+        self.has_pamac = shutil.which('pamac') is not None
+
+    def __repr__(self):
+        backends = []
+        if self.has_pacman:
+            backends.append('pacman')
+        if self.has_flatpak:
+            backends.append('flatpak')
+        if self.has_yay:
+            backends.append('yay (AUR)')
+        if self.has_paru:
+            backends.append('paru (AUR)')
+        if self.has_pamac:
+            backends.append('pamac')
+        return f"Backend: {', '.join(backends) if backends else 'NONE'}"
+
+backend = Backend()
+
+class AptCompatError(Exception):
+    """Custom exception for apt-compat errors."""
+    pass
+
+class AptCompat:
+    """Main APT compatibility layer class."""
+
+    def __init__(self):
+        self.backend = backend
+        self.dry_run = False
+        self.assume_yes = False
+        self.verbose = False
+
+    def _run_cmd(self, cmd: List[str], capture: bool = True, check: bool = True,
+                 input_text: Optional[str] = None) -> subprocess.CompletedProcess:
+        """Run a command safely."""
+        if self.verbose or self.dry_run:
+            print(f"{Colors.CYAN}$ {' '.join(cmd)}{Colors.RESET}")
+
+        if self.dry_run:
+            return subprocess.CompletedProcess(cmd, 0, '', '')
+
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=capture,
+                text=True,
+                input=input_text,
+                check=check
+            )
+            return result
+        except subprocess.CalledProcessError as e:
+            if check:
+                raise AptCompatError(f"Command failed: {' '.join(cmd)}\n{e.stderr}")
+            return e
+        except FileNotFoundError:
+            raise AptCompatError(f"Command not found: {cmd[0]}")
+
+    def _check_root(self) -> bool:
+        """Check if running as root."""
+        return os.geteuid() == 0
+
+    def _require_root(self, operation: str) -> None:
+        """Require root privileges for destructive operations."""
+        if not self._check_root():
+            raise AptCompatError(
+                f"{operation} requires root privileges. Use sudo."
+            )
+
+    def _confirm(self, message: str, default: bool = False) -> bool:
+        """Ask for user confirmation."""
+        if self.assume_yes:
+            return True
+        suffix = " [Y/n] " if default else " [y/N] "
+        try:
+            response = input(f"{Colors.YELLOW}{message} {Colors.RESET}").strip().lower()
+            if not response:
+                return default
+            return response in ('y', 'yes')
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return False
+
+    def _run_pacman(self, args: List[str],
+                    check: bool = True) -> subprocess.CompletedProcess:
+        """Run pacman command with proper environment."""
+        cmd = ['pacman'] + args
+        return self._run_cmd(cmd, check=check)
+
+    def _parse_pkg_args(self, args: List[str]) -> Tuple[List[str], bool, bool]:
+        """Parse package arguments into (packages, dry_run, assume_yes)."""
+        pkgs: List[str] = []
+        dry_run = self.dry_run
+        assume_yes = self.assume_yes
+        for arg in args:
+            if arg in ('-s', '--dry-run', '--simulate'):
+                dry_run = True
+            elif arg in ('-y', '--yes', '--assume-yes'):
+                assume_yes = True
+            elif arg.startswith('-'):
+                continue
+            else:
+                pkgs.append(arg)
+        return pkgs, dry_run, assume_yes
+
+    def _validate_packages(self, pkgs: List[str]) -> None:
+        """Reject inputs that this compatibility layer cannot handle."""
+        for pkg in pkgs:
+            if pkg.endswith('.deb') or '/' in pkg:
+                raise AptCompatError(
+                    f"'{pkg}': Debian .deb packages are not supported. "
+                    "Use Arch Linux packages."
+                )
+            if not re.match(r'^[A-Za-z0-9@._+:-]+$', pkg):
+                raise AptCompatError(f"Invalid package name: {pkg}")
+
+    def _run_flatpak(self, args: List[str],
+                     check: bool = True) -> subprocess.CompletedProcess:
+        """Run flatpak command."""
+        cmd = ['flatpak'] + args
+        return self._run_cmd(cmd, check=check)
+
+    def _run_yay(self, args: List[str],
+                 check: bool = True) -> subprocess.CompletedProcess:
+        """Run yay command (AUR helper)."""
+        if not self.backend.has_yay:
+            raise AptCompatError("yay not installed. Install yay for AUR support.")
+        cmd = ['yay'] + args
+        return self._run_cmd(cmd, check=check)
+
+    def cmd_update(self, args: List[str]) -> int:
+        """apt update - Refresh package databases."""
+        self._require_root("Update")
+        _, dry_run, assume_yes = self._parse_pkg_args(args)
+        print(f"{Colors.BLUE}Refreshing package databases...{Colors.RESET}")
+
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] Refreshing package databases...{Colors.RESET}")
+            pacman_args = ['-Sy']
+            if assume_yes:
+                pacman_args.append('--noconfirm')
+            if dry_run:
+                print(f"{Colors.YELLOW}[pacman] Would run: pacman {' '.join(pacman_args)}{Colors.RESET}")
+            else:
+                self._run_pacman(pacman_args)
+
+        if self.backend.has_flatpak:
+            print(f"{Colors.CYAN}[flatpak] Updating remote references...{Colors.RESET}")
+            if dry_run:
+                print(f"{Colors.YELLOW}[flatpak] Would run: flatpak update --appstream{Colors.RESET}")
+            else:
+                self._run_flatpak(['update', '--appstream'])
+
+        print(f"{Colors.GREEN}Package databases refreshed.{Colors.RESET}")
+        return 0
+
+    def cmd_upgrade(self, args: List[str]) -> int:
+        """apt upgrade - Perform a full Arch Linux system upgrade."""
+        self._require_root("Upgrade")
+        _, dry_run, assume_yes = self._parse_pkg_args(args)
+        if dry_run:
+            print(f"{Colors.YELLOW}Dry run mode - no changes will be made{Colors.RESET}")
+
+        print(f"{Colors.BLUE}Upgrading packages (full system upgrade)...{Colors.RESET}")
+
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] Upgrading packages...{Colors.RESET}")
+            pacman_args = ['-Syu']
+            if assume_yes:
+                pacman_args.append('--noconfirm')
+            if dry_run:
+                print(f"{Colors.YELLOW}[pacman] Would run: pacman {' '.join(pacman_args)}{Colors.RESET}")
+            else:
+                self._run_pacman(pacman_args)
+
+        if self.backend.has_flatpak:
+            print(f"{Colors.CYAN}[flatpak] Updating applications...{Colors.RESET}")
+            if dry_run:
+                print(f"{Colors.YELLOW}[flatpak] Would run: flatpak update -y{Colors.RESET}")
+            else:
+                self._run_flatpak(['update', '-y'])
+
+        print(f"{Colors.GREEN}Upgrade complete.{Colors.RESET}")
+        return 0
+
+    def cmd_install(self, args: List[str]) -> int:
+        """apt install <package>... - Install Arch Linux packages."""
+        if not args:
+            raise AptCompatError("No package specified for installation.")
+
+        self._require_root("Installation")
+        pkgs, dry_run, assume_yes = self._parse_pkg_args(args)
+        if not pkgs:
+            raise AptCompatError("No packages specified for installation.")
+        self._validate_packages(pkgs)
+
+        if dry_run:
+            print(f"{Colors.YELLOW}Dry run mode - no changes will be made{Colors.RESET}")
+
+        print(f"{Colors.BLUE}Installing packages: {', '.join(pkgs)}{Colors.RESET}")
+
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] Installing packages...{Colors.RESET}")
+            pacman_args = ['-S', '--needed'] + pkgs
+            if assume_yes:
+                pacman_args.append('--noconfirm')
+            if dry_run:
+                print(f"{Colors.YELLOW}[pacman] Would run: pacman {' '.join(pacman_args)}{Colors.RESET}")
+            else:
+                self._run_pacman(pacman_args)
+                print(f"{Colors.GREEN}Installation complete.{Colors.RESET}")
+        else:
+            raise AptCompatError("pacman is not available; cannot install packages.")
+
+        return 0
+
+    def _remove_impl(self, args: List[str], purge: bool) -> int:
+        """Shared implementation for apt remove and apt purge."""
+        if not args:
+            raise AptCompatError("No package specified for removal.")
+
+        self._require_root("Removal")
+        pkgs, dry_run, assume_yes = self._parse_pkg_args(args)
+        if not pkgs:
+            raise AptCompatError("No packages specified for removal.")
+        self._validate_packages(pkgs)
+
+        if dry_run:
+            print(f"{Colors.YELLOW}Dry run mode - no changes will be made{Colors.RESET}")
+
+        action = "Purging" if purge else "Removing"
+        print(f"{Colors.BLUE}{action} packages: {', '.join(pkgs)}{Colors.RESET}")
+
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] {action} packages...{Colors.RESET}")
+            # remove keeps configuration files; purge also removes them and
+            # unneeded dependencies.
+            pacman_args = (['-Rns'] if purge else ['-R']) + pkgs
+            if assume_yes:
+                pacman_args.append('--noconfirm')
+            if dry_run:
+                print(f"{Colors.YELLOW}[pacman] Would run: pacman {' '.join(pacman_args)}{Colors.RESET}")
+            else:
+                if not assume_yes and not self._confirm(
+                        f"{action} {', '.join(pkgs)}?", default=False):
+                    print(f"{Colors.YELLOW}Aborted.{Colors.RESET}")
+                    return 1
+                self._run_pacman(pacman_args)
+                print(f"{Colors.GREEN}{action} complete.{Colors.RESET}")
+        else:
+            raise AptCompatError("pacman is not available; cannot remove packages.")
+
+        return 0
+
+    def cmd_remove(self, args: List[str]) -> int:
+        """apt remove <package>... - Remove packages, keeping configuration."""
+        return self._remove_impl(args, purge=False)
+
+    def cmd_purge(self, args: List[str]) -> int:
+        """apt purge <package>... - Remove packages and configuration."""
+        return self._remove_impl(args, purge=True)
+
+    def cmd_search(self, args: List[str]) -> int:
+        """apt search <query> - Search for packages."""
+        if not args:
+            raise AptCompatError("No search query provided.")
+
+        query = ' '.join(args)
+        print(f"{Colors.BLUE}Searching for: {query}{Colors.RESET}")
+
+        # Search pacman
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] Searching repositories...{Colors.RESET}")
+            result = self._run_pacman(['-Ss', query], check=False)
+            if result.stdout.strip():
+                print(result.stdout)
+            else:
+                print(f"{Colors.YELLOW}No packages found for '{query}'.{Colors.RESET}")
+
+        # Search flatpak
+        if self.backend.has_flatpak:
+            print(f"{Colors.CYAN}[flatpak] Searching Flathub...{Colors.RESET}")
+            self._run_flatpak(['search', query], check=False)
+
+        return 0
+
+    def cmd_show(self, args: List[str]) -> int:
+        """apt show <package> - Show package details."""
+        if not args:
+            raise AptCompatError("No package specified.")
+
+        pkg = args[0]
+        print(f"{Colors.BLUE}Showing details for: {pkg}{Colors.RESET}")
+
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] Package details:{Colors.RESET}")
+            self._run_pacman(['-Si', pkg])
+
+        if self.backend.has_flatpak:
+            print(f"{Colors.CYAN}[flatpak] Application info:{Colors.RESET}")
+            self._run_flatpak(['info', pkg])
+
+        return 0
+
+    def cmd_autoremove(self, args: List[str]) -> int:
+        """apt autoremove - Remove unused dependencies."""
+        self._require_root("Autoremove")
+
+        dry_run = '--dry-run' in args or '-s' in args
+        if '--dry-run' in args or '-s' in args:
+            self.dry_run = True
+            print(f"{Colors.YELLOW}Dry run mode{Colors.RESET}")
+
+        print(f"{Colors.BLUE}Removing unused dependencies...{Colors.RESET}")
+
+        if self.backend.has_pacman:
+            print(f"{Colors.CYAN}[pacman] Removing unused dependencies...{Colors.RESET}")
+            if dry_run:
+                print(f"{Colors.YELLOW}[pacman] Would remove orphaned packages{Colors.RESET}")
+            else:
+                if not self._confirm("Remove orphaned packages?", default=True):
+                    print(f"{Colors.YELLOW}Aborted.{Colors.RESET}")
+                    return 1
+                # Get orphaned packages and remove them
+                result = self._run_pacman(['-Qtdq'], check=False)
+                orphans = result.stdout.strip().split()
+                if orphans:
+                    self._run_pacman(['-Rns'] + orphans)
+                else:
+                    print(f"{Colors.GREEN}No orphaned packages found.{Colors.RESET}")
+
+        print(f"{Colors.GREEN}Autoremove complete.{Colors.RESET}")
+        return 0
+
+    def cmd_list(self, args: List[str]) -> int:
+        """apt list [--installed] - List packages."""
+        show_installed = '--installed' in args
+
+        if show_installed:
+            print(f"{Colors.BLUE}Installed packages:{Colors.RESET}")
+
+            if self.backend.has_pacman:
+                print(f"{Colors.CYAN}[pacman] Installed packages:{Colors.RESET}")
+                self._run_pacman(['-Q'])
+
+            if self.backend.has_flatpak:
+                print(f"{Colors.CYAN}[flatpak] Installed applications:{Colors.RESET}")
+                self._run_flatpak(['list', '--app'])
+
+            if not self.backend.has_pacman and not self.backend.has_flatpak:
+                print(f"{Colors.YELLOW}No package manager backend available.{Colors.RESET}")
+                print(f"{Colors.DIM}Install pacman or flatpak to use package listing.{Colors.RESET}")
+        else:
+            # List available packages - not typically used in Arch
+            print(f"{Colors.YELLOW}Use 'apt search <query>' to search for packages.{Colors.RESET}")
+            print(f"For installed packages, use: apt list --installed")
+            if not self.backend.has_pacman and not self.backend.has_flatpak:
+                print(f"{Colors.YELLOW}No package manager backend available.{Colors.RESET}")
+        return 0
+
+    def cmd_show_version(self) -> int:
+        """apt --version or apt -v"""
+        print(f"mark-apt {__version__} (Mark Linux APT Compatibility Layer)")
+        print(f"{self.backend}")
+        return 0
+
+    def cmd_help(self, args: List[str]) -> int:
+        """apt help"""
+        print(f"""{Colors.BOLD}mark-apt {__version__} - Mark Linux APT Compatibility Layer{Colors.RESET}
+
+{Colors.BOLD}USAGE:{Colors.RESET}
+    apt <command> [options] [packages...]
+
+{Colors.BOLD}COMMANDS:{Colors.RESET}
+    update           Refresh package databases
+    upgrade          Full system upgrade (pacman -Syu)
+    install <pkg>    Install Arch Linux packages
+    remove <pkg>     Remove packages, keeping configuration
+    purge <pkg>      Remove packages, configuration, and unneeded deps
+    search <query>   Search for packages
+    show <pkg>       Show package details
+    autoremove       Remove unused dependencies
+    list [--installed]  List packages
+    help             Show this help
+    --version        Show version
+
+{Colors.BOLD}OPTIONS:{Colors.RESET}
+    -y, --yes           Assume yes to all prompts
+    -s, --dry-run       Simulate operations (no changes)
+    --dry-run           Same as -s
+    --installed         List installed packages (for 'list')
+    -h, --help          Show this help
+    -v, --version       Show version
+
+{Colors.BOLD}BACKEND:{Colors.RESET}
+    {self.backend}
+
+{Colors.YELLOW}NOTE:{Colors.RESET} This is an APT compatibility layer for Mark Linux.
+It translates APT commands to native Arch Linux package management (pacman, flatpak).
+It does NOT provide Debian/APT repositories or .deb packages.
+""")
+        return 0
+
+
+def main():
+    # Disable colors if not a TTY
+    if not sys.stdout.isatty():
+        Colors.disable()
+
+    parser = argparse.ArgumentParser(
+        prog='apt',
+        description='Mark Linux APT Compatibility Layer',
+        add_help=False,
+        formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+
+    parser.add_argument('-y', '--yes', action='store_true', help='Assume yes to all prompts')
+    parser.add_argument('-s', '--dry-run', action='store_true', help='Simulate operations')
+    parser.add_argument('-h', '--help', action='store_true', help='Show help')
+    parser.add_argument('-v', '--version', action='store_true', help='Show version')
+    parser.add_argument('--installed', action='store_true', help='List installed packages (for list)')
+    parser.add_argument('command', nargs='?', help='Command to execute')
+    parser.add_argument('args', nargs=argparse.REMAINDER, help='Command arguments')
+
+    # Parse known args to handle --help, --version first
+    args, remaining = parser.parse_known_args()
+
+    if args.version:
+        print(f"mark-apt {__version__} (Mark Linux APT Compatibility Layer)")
+        print(f"{backend}")
+        return 0
+
+    if args.help or not args.command:
+        apt = AptCompat()
+        return apt.cmd_help([])
+
+    # Create apt instance with parsed flags
+    apt = AptCompat()
+    apt.assume_yes = args.yes
+    apt.dry_run = args.dry_run
+    apt.verbose = False
+
+    command = args.command
+    cmd_args = args.args or []
+
+    try:
+        if command == 'update':
+            return apt.cmd_update(cmd_args)
+        elif command in ('upgrade', 'full-upgrade', 'dist-upgrade'):
+            return apt.cmd_upgrade(cmd_args)
+        elif command == 'install':
+            return apt.cmd_install(cmd_args)
+        elif command == 'remove':
+            return apt.cmd_remove(cmd_args)
+        elif command == 'purge':
+            return apt.cmd_purge(cmd_args)
+        elif command == 'search':
+            return apt.cmd_search(cmd_args)
+        elif command == 'show':
+            return apt.cmd_show(cmd_args)
+        elif command == 'autoremove':
+            return apt.cmd_autoremove(cmd_args)
+        elif command == 'list':
+            return apt.cmd_list(cmd_args)
+        elif command == 'help':
+            return apt.cmd_help(cmd_args)
+        else:
+            print(f"{Colors.RED}E: Invalid command '{command}'{Colors.RESET}")
+            print(f"Use 'apt help' for usage information.")
+            return 1
+    except AptCompatError as e:
+        print(f"{Colors.RED}E: {e}{Colors.RESET}")
+        return 1
+    except KeyboardInterrupt:
+        print(f"\n{Colors.YELLOW}Interrupted.{Colors.RESET}")
+        return 130
+    except Exception as e:
+        print(f"{Colors.RED}E: Internal error: {e}{Colors.RESET}")
+        if os.environ.get('MARK_APT_DEBUG'):
+            import traceback
+            traceback.print_exc()
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

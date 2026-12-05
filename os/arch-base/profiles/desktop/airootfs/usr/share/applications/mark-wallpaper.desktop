@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Mark Wallpaper
+Comment=Mark Linux wallpaper manager
+Exec=mark-wallpaper
+Icon=preferences-desktop-wallpaper
+Terminal=false
+Type=Application
+Categories=Settings;Desktop;

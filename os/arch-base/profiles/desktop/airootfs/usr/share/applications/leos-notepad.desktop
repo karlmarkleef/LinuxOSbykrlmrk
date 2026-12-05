@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LEOS Notepad
+GenericName=Text Editor
+Comment=Create and edit text files
+Exec=leos-notepad %F
+Icon=leos-notepad-symbolic
+Terminal=false
+Categories=Utility;TextEditor;GTK;
+MimeType=text/plain;text/x-log;text/x-config;text/x-python;text/x-shellscript;text/x-csrc;text/x-c++src;text/x-java;text/x-perl;text/x-sql;text/xml;application/json;application/x-shellscript;text/x-markdown;
+StartupNotify=true
+Keywords=Text;Editor;Notepad;Plaintext;

@@ -1,0 +1,148 @@
+# Mark Linux Build Manifest Template
+# Version: 0.0.3_dev
+# Build ID: 021226_11911
+#
+# This file records the package versions and build configuration used
+# to produce a reproducible Mark Linux ISO. Fill in actual versions
+# after each build using `pacman -Q` output from the built rootfs.
+
+[build-identity]
+os = "Mark Linux"
+version = "0.0.3_dev"
+build_id = "021226_11911"
+base_distribution = "Arch Linux"
+
+[base-packages]
+# From os/packages/base.x86_64 + os/arch-base/profiles/base/packages.x86_64
+base = ""
+linux = ""
+linux-firmware = ""
+mkinitcpio = ""
+mkinitcpio-archiso = ""
+syslinux = ""
+amd-ucode = ""
+dosfstools = ""
+efibootmgr = ""
+gptfdisk = ""
+grub = ""
+parted = ""
+arch-install-scripts = ""
+
+[desktop-packages]
+# From os/packages/desktop.x86_64 + os/arch-base/profiles/desktop/packages.x86_64
+hyprland = ""
+hyprpaper = ""
+waybar = ""
+mako = ""
+nwg-dock-hyprland = ""
+fuzzel = ""
+foot = ""
+thunar = ""
+fastfetch = ""
+networkmanager = ""
+pipewire = ""
+pipewire-pulse = ""
+wireplumber = ""
+polkit = ""
+polkit-gnome = ""
+blueZ = ""
+blueman = ""
+brightnessctl = ""
+mesa = ""
+nvidia-open = ""
+xdg-desktop-portal-hyprland = ""
+xdg-desktop-portal-gtk = ""
+xdg-desktop-portal = ""
+open-vm-tools = ""
+
+[storage-packages]
+# Storage stack per Master Spec §6 (ext4 + LVM Thin, NO Btrfs)
+lvm2 = ""
+dmraid = ""
+mdadm = ""
+cryptsetup = ""
+smartmontools = ""
+nvme-cli = ""
+
+[backup-packages]
+# Restic backup integration per Master Spec §8
+restic = ""
+rclone = ""
+
+[restic]
+# Per Master Spec §8 - restic is the primary backup engine
+enabled = true
+destinations = ["external-drive", "nas"]
+schedule_home = "daily"
+schedule_mai = "daily"
+retention_daily = 14
+retention_weekly = 8
+retention_monthly = 12
+
+[snapshot-manager]
+# Per Master Spec §7 - Mark Snapshot Manager is primary
+enabled = true
+vg_name = "mark-vg"
+thin_pool = "mark-pool"
+lv_root = "lv-root"
+lv_home = "lv-home"
+lv_swap = "lv-swap"
+lv_recovery = "lv-recovery"
+lv_mai_data = "lv-mai-data"
+root_thin_virtual_size_gib = 120
+autoextend_threshold_percent = 70
+autoextend_increment_percent = 20
+
+[swap]
+# Per Master Spec §6.2 - Hybrid ZRAM + disk swap
+zram_enabled = true
+zram_size_gib_formula = "min(50% of RAM, 4 GiB)"
+disk_swap_gib_2to4_ram = "2-4"
+disk_swap_gib_8plus_ram = "4"
+disk_swap_gib_64plus_ram = "4-8"
+hibernate_enabled = false
+
+[bootloader]
+type = "GRUB"
+efi = true
+legacy_bios = true
+efi_filesystem = "FAT32"
+boot_partition = "separate ext4"
+
+[filesystem]
+root = "ext4"
+boot = "ext4"
+efi = "FAT32"
+volume_manager = "LVM Thin"
+encryption = "None"
+btrfs = "Excluded per Master Spec §6"
+
+[desktop]
+compositor = "Hyprland"
+display_protocol = "Wayland"
+display_manager = "SDDM"
+shell = "LEOS Shell (Quickshell/QML + Rust backend)"
+theme_engine = "LEOS Theme Engine"
+wallpaper_engine = "LEOS Wallpaper Engine"
+
+[mai]
+enabled = true
+runtime_manager = "On demand"
+persistent_data = "/var/lib/mai"
+checkpoint = true
+backup_restore = true
+
+[build-tools]
+rust_toolchain = "1.100.0"
+cargo = "1.100.0"
+pacstrap = "arch-install-scripts"
+mkfs_erofs = "erofs-utils"
+xorriso = "xorriso"
+grub_mkstandalone = "grub"
+build_environment = "WSL MarkLinuxArchBuild"
+
+[validation]
+iso_structure = "marklinux/boot/x86_64/ + marklinux/x86_64/"
+boot_entries = ["Try Mark Linux (x86_64)", "System restart", "System shutdown"]
+checksum = "SHA-256"
+build_manifest = "This file"

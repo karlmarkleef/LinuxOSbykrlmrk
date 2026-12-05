@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=LEOS Screenshot
+GenericName=Screenshot Tool
+Comment=Capture and annotate screenshots on Wayland
+Exec=leos-screenshot %F
+Icon=leos-screenshot-symbolic
+Terminal=false
+Categories=Utility;Graphics;GTK;
+Actions=FullScreen;Region;ActiveWindow;
+StartupNotify=true
+Keywords=Screenshot;Capture;Snip;Annotation;Wayland;Hyprland;
+
+[Desktop Action FullScreen]
+Name=Capture Full Screen
+Exec=leos-screenshot --capture=fullscreen --clipboard
+
+[Desktop Action Region]
+Name=Capture Region
+Exec=leos-screenshot --capture=region --clipboard
+
+[Desktop Action ActiveWindow]
+Name=Capture Active Window
+Exec=leos-screenshot --capture=window --clipboard

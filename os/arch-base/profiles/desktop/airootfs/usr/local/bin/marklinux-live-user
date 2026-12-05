@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+if ! /usr/bin/id mark >/dev/null 2>&1; then
+  /usr/bin/useradd --create-home --user-group --shell /bin/bash \
+    --groups wheel,video,render,input,audio,storage,optical mark
+fi
+# The live account is intentionally passwordless and autologged-in. An empty
+# password field (not a weak default password) lets PAM's nullok path accept
+# the autologin session while keeping the account usable for recovery.
+/usr/bin/passwd -d mark >/dev/null 2>&1 || true
+if ! pgrep -x vmtoolsd >/dev/null 2>&1; then
+  /usr/bin/nohup /usr/bin/vmtoolsd >/dev/null 2>&1 &
+fi

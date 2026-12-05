@@ -1,0 +1,26 @@
+[Unit]
+Description=Restic Retention Policy Enforcement
+Documentation=man:mark-backup(1)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/mark-backup retention apply
+EnvironmentFile=-/etc/mark/backup.env
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mark/backup /mnt/backup /etc/mark
+
+# Resource limits
+MemoryMax=1G
+CPUQuota=25%
+
+[Install]
+WantedBy=multi-user.target

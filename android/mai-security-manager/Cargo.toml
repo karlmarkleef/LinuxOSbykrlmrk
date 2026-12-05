@@ -1,0 +1,58 @@
+[package]
+name = "mai-security-manager"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "MAI Security Manager - Process isolation and permission management for Android apps"
+repository = "https://github.com/marklinux/mai"
+homepage = "https://marklinux.org"
+documentation = "https://docs.marklinux.org/mai-security-manager"
+categories = ["os", "security", "android", "sandbox", "permissions"]
+keywords = ["android", "security", "sandbox", "permissions", "selinux", "mark-linux"]
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true, features = ["codec", "io"] }
+futures = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+smallvec = { workspace = true }
+parking_lot = { workspace = true }
+once_cell = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde", "fast-rng"] }
+bitflags = { workspace = true }
+nix = { workspace = true, features = ["fs", "process"] }
+libc = { workspace = true }
+libloading = { workspace = true }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+# Capabilities
+caps = "0.5"
+
+# Seccomp
+libseccomp = "0.3"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+pretty_assertions = { workspace = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.test]
+opt-level = 0
+debug = true

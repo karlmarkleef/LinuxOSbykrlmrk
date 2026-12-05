@@ -1,0 +1,238 @@
+//! Wallpaper management backend for Mark Linux.
+//!
+//! Persists wallpaper path, mode, and slideshow preferences to
+//! /var/lib/marklinux/wallpaper-settings and writes hyprpaper.conf.
+//! No GTK4 dependency; pure std library.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+/// Default persistence path.
+pub const WALLPAPER_SETTINGS_PATH: &str = "/var/lib/marklinux/wallpaper-settings";
+
+/// Default hyprpaper config path.
+pub const HYPRPAPER_CONFIG_PATH: &str = "/usr/share/marklinux/wallpapers/hyprpaper.conf";
+
+/// Wallpaper scaling/mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperMode {
+    Fill,
+    Fit,
+    Stretch,
+    Tile,
+    Center,
+}
+
+impl Default for WallpaperMode {
+    fn default() -> Self {
+        Self::Fill
+    }
+}
+
+impl WallpaperMode {
+    pub fn as_hyprpaper_value(&self) -> &'static str {
+        match self {
+            WallpaperMode::Fill => "fill",
+            WallpaperMode::Fit => "fit",
+            WallpaperMode::Stretch => "stretch",
+            WallpaperMode::Tile => "tile",
+            WallpaperMode::Center => "center",
+        }
+    }
+}
+
+/// Wallpaper settings persisted by Mark Linux.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WallpaperSettings {
+    pub wallpaper: String,
+    pub mode: WallpaperMode,
+    pub slideshow: bool,
+    pub slideshow_interval: u32, // seconds
+}
+
+impl Default for WallpaperSettings {
+    fn default() -> Self {
+        Self {
+            wallpaper: "/usr/share/marklinux/wallpapers/marklinux-glass.png".to_owned(),
+            mode: WallpaperMode::Fill,
+            slideshow: false,
+            slideshow_interval: 300,
+        }
+    }
+}
+
+impl WallpaperSettings {
+    /// Read persisted wallpaper settings, falling back to defaults.
+    pub fn load() -> WallpaperSettings {
+        Self::load_at(Path::new(WALLPAPER_SETTINGS_PATH))
+    }
+
+    /// Read persisted wallpaper settings from an explicit file path.
+    pub fn load_at(path: &Path) -> WallpaperSettings {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        Self::from_conf_text(&text)
+    }
+
+    /// Persist wallpaper settings to the default settings path.
+    pub fn save(&self) -> io::Result<()> {
+        Self::save_at(Path::new(WALLPAPER_SETTINGS_PATH), self)
+    }
+
+    /// Persist wallpaper settings to an explicit file path.
+    pub fn save_at(path: &Path, settings: &WallpaperSettings) -> io::Result<()> {
+        mark_system_backend::atomic_write(path, settings.to_conf_text().as_bytes())
+    }
+
+    /// Parse wallpaper settings from a key=value document.
+    pub fn from_conf_text(text: &str) -> WallpaperSettings {
+        let mut settings = WallpaperSettings::default();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match key {
+                "wallpaper" => {
+                    settings.wallpaper = value.to_owned();
+                }
+                "mode" => {
+                    settings.mode = match value.to_ascii_lowercase().as_str() {
+                        "fit" => WallpaperMode::Fit,
+                        "stretch" => WallpaperMode::Stretch,
+                        "tile" => WallpaperMode::Tile,
+                        "center" => WallpaperMode::Center,
+                        _ => WallpaperMode::Fill,
+                    };
+                }
+                "slideshow" => {
+                    settings.slideshow = value.eq_ignore_ascii_case("true")
+                        || value.eq_ignore_ascii_case("yes")
+                        || value.eq_ignore_ascii_case("1")
+                        || value.eq_ignore_ascii_case("on");
+                }
+                "slideshow-interval" => {
+                    if let Ok(v) = value.parse::<u32>() {
+                        settings.slideshow_interval = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+        settings
+    }
+
+    /// Serialize wallpaper settings to key=value text.
+    pub fn to_conf_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("wallpaper={}\n", self.wallpaper));
+        out.push_str(&format!("mode={}\n", self.mode.as_hyprpaper_value()));
+        out.push_str(&format!("slideshow={}\n", self.slideshow));
+        out.push_str(&format!("slideshow-interval={}\n", self.slideshow_interval));
+        out
+    }
+
+    /// Generate hyprpaper.conf content from settings.
+    pub fn to_hyprpaper_conf(&self) -> String {
+        let mut out = String::new();
+        out.push_str("# Mark Linux hyprpaper configuration\n");
+        out.push_str("# Generated by Mark Settings - do not edit manually\n\n");
+        out.push_str("preload = ");
+        out.push_str(&self.wallpaper);
+        out.push('\n');
+        out.push_str("wallpaper = ,");
+        out.push_str(&self.wallpaper);
+        out.push('\n');
+        out.push_str("splash = false\n");
+        out.push_str("ipc = on\n");
+        out
+    }
+
+    /// Write hyprpaper.conf from settings.
+    pub fn write_hyprpaper_conf(&self, path: &Path) -> io::Result<()> {
+        mark_system_backend::atomic_write(path, self.to_hyprpaper_conf().as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_wallpaper_settings_are_valid() {
+        let settings = WallpaperSettings::default();
+        assert_eq!(
+            settings.wallpaper,
+            "/usr/share/marklinux/wallpapers/marklinux-glass.png"
+        );
+        assert_eq!(settings.mode, WallpaperMode::Fill);
+        assert!(!settings.slideshow);
+        assert_eq!(settings.slideshow_interval, 300);
+    }
+
+    #[test]
+    fn parses_wallpaper_settings() {
+        let settings = WallpaperSettings::from_conf_text(
+            "wallpaper=/usr/share/backgrounds/my.png\n\
+             mode=fit\n\
+             slideshow=true\n\
+             slideshow-interval=60\n",
+        );
+        assert_eq!(settings.wallpaper, "/usr/share/backgrounds/my.png");
+        assert_eq!(settings.mode, WallpaperMode::Fit);
+        assert!(settings.slideshow);
+        assert_eq!(settings.slideshow_interval, 60);
+    }
+
+    #[test]
+    fn unknown_keys_are_ignored() {
+        let settings = WallpaperSettings::from_conf_text(
+            "unknown-key=whatever\nslideshow-interval=not-a-number\n",
+        );
+        assert_eq!(settings.slideshow_interval, 300);
+    }
+
+    #[test]
+    fn saves_and_loads_roundtrip() {
+        let settings = WallpaperSettings {
+            wallpaper: "/usr/share/backgrounds/custom.png".to_owned(),
+            mode: WallpaperMode::Tile,
+            slideshow: true,
+            slideshow_interval: 120,
+            ..WallpaperSettings::default()
+        };
+        let temp = std::env::temp_dir().join(format!(
+            "mark-wallpaper-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("wallpaper-settings");
+        WallpaperSettings::save_at(&path, &settings).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("wallpaper=/usr/share/backgrounds/custom.png"));
+        assert!(text.contains("mode=tile"));
+        let loaded = WallpaperSettings::load_at(&path);
+        assert_eq!(loaded, settings);
+    }
+
+    #[test]
+    fn hyprpaper_conf_contains_wallpaper_path() {
+        let settings = WallpaperSettings {
+            wallpaper: "/usr/share/backgrounds/test.png".to_owned(),
+            ..WallpaperSettings::default()
+        };
+        let conf = settings.to_hyprpaper_conf();
+        assert!(conf.contains("/usr/share/backgrounds/test.png"));
+        assert!(conf.contains("preload ="));
+        assert!(conf.contains("wallpaper = ,"));
+    }
+}

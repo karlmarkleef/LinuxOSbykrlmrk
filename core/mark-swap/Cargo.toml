@@ -1,0 +1,30 @@
+[package]
+name = "mark-swap"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Hybrid swap management for Mark Linux (ZRAM + disk swap)"
+
+[lib]
+name = "mark_swap"
+path = "src/lib.rs"
+
+[dependencies]
+# Workspace dependencies
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+
+# Project dependencies
+mark-lvm-allocation = { path = "../mark-lvm-allocation" }
+mark-system-backend = { path = "../../shared/system-backend" }
+
+# Testing
+#[dev-dependencies]
+tempfile = "3"
+pretty_assertions = "1"

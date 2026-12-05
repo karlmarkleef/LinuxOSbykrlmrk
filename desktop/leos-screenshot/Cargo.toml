@@ -1,0 +1,33 @@
+[package]
+name = "leos-screenshot"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LEOS Screenshot - Native Wayland screenshot and annotation utility for Mark Linux"
+
+[lib]
+name = "leos_screenshot"
+path = "src/lib.rs"
+
+[[bin]]
+name = "leos-screenshot"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+gio = { workspace = true }
+cairo-rs = { version = "0.22", features = ["png"] }
+leos-design = { path = "../leos-design" }
+ashpd = { version = "0.14", features = ["tokio", "screenshot"] }
+tokio = { version = "1", features = ["rt", "time"] }
+anyhow = "1"
+dirs = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.24", features = ["png", "jpeg", "webp"] }
+
+[dev-dependencies]
+tempfile = "3"

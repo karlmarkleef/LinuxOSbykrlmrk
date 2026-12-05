@@ -1,0 +1,50 @@
+[package]
+name = "mai-android-runtime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "MAI Android Runtime - binds app lifecycle to Android processes (ART)"
+repository = "https://github.com/marklinux/mai"
+homepage = "https://marklinux.org"
+documentation = "https://docs.marklinux.org/mai-android-runtime"
+categories = ["os", "embedded", "system", "android"]
+keywords = ["android", "wayland", "desktop", "hyprland", "runtime", "mark-linux"]
+
+[dependencies]
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full", "macros", "rt-multi-thread"] }
+futures = { workspace = true }
+async-trait = { workspace = true }
+uuid = { workspace = true, features = ["v4", "serde", "fast-rng"] }
+tracing = { workspace = true, features = ["std"] }
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+# MAI bridges
+mai-core = { workspace = true }
+mai-window-bridge = { workspace = true }
+mai-graphics-bridge = { workspace = true }
+mai-input-bridge = { workspace = true }
+mai-audio-bridge = { workspace = true }
+mai-android-platform = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+pretty_assertions = { workspace = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 0
+debug = true
+
+[profile.test]
+opt-level = 0
+debug = true

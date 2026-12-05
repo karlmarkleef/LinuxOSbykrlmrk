@@ -1,0 +1,24 @@
+[package]
+name = "leos-paint"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LEOS Paint - Basic drawing and image editing application for Mark Linux"
+
+[lib]
+name = "leos_paint"
+path = "src/lib.rs"
+
+[[bin]]
+name = "leos-paint"
+path = "src/main.rs"
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+gio = { workspace = true }
+cairo-rs = { version = "0.22", features = ["png", "svg"] }
+leos-design = { path = "../leos-design" }
+
+[dev-dependencies]
+tempfile = "3"

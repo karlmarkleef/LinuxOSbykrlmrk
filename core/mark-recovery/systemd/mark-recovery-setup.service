@@ -1,0 +1,24 @@
+[Unit]
+Description=Mark Linux Recovery Environment Setup
+Documentation=man:mark-recovery(1)
+DefaultDependencies=no
+After=systemd-udev-settle.service lvm2-monitor.service
+Before=basic.target
+Wants=lvm2-monitor.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/mark/recovery/setup.sh
+RemainAfterExit=yes
+StandardOutput=journal
+StandardError=journal
+
+# Security hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/mark/recovery /run/mark /mnt/backup
+
+[Install]
+WantedBy=basic.target

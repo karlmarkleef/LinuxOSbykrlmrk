@@ -1,0 +1,12 @@
+[Unit]
+Description=Restic Retention Policy Timer
+Requires=mark-backup-retention.service
+
+[Timer]
+OnCalendar=weekly
+Persistent=true
+RandomizedDelaySec=3h
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target

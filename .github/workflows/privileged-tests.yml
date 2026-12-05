@@ -1,0 +1,219 @@
+name: Privileged Tests (Self-Hosted Runner Required)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uefi-boot-kvm:
+    name: UEFI Boot Test (KVM)
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download recovery image
+        uses: actions/download-artifact@v4
+        with:
+          name: recovery-image-${{ github.run_id }}
+          path: /tmp
+      - name: Verify KVM
+        run: |
+          ls -la /dev/kvm
+          kvm-ok
+      - name: Run UEFI boot test (KVM)
+        run: |
+          set -e
+          cd /tmp
+          echo "Starting UEFI boot test with KVM..."
+          timeout 180 qemu-system-x86_64 \
+            -enable-kvm \
+            -cpu host \
+            -m 2G \
+            -bios /usr/share/edk2/x64/OVMF.fd \
+            -drive file=/tmp/mark-recovery.img,format=raw,if=virtio \
+            -boot d \
+            -serial mon:stdio \
+            -no-reboot \
+            -display none \
+            2>&1 | tee /tmp/uefi-boot.log
+          
+          echo "=== UEFI Boot Test Log ==="
+          cat /tmp/uefi-boot.log
+          
+          # Check for successful boot indicators
+          if ! grep -q "Welcome to GRUB" /tmp/uefi-boot.log; then
+            echo "❌ GRUB did not load"
+            exit 1
+          fi
+          echo "✅ GRUB loaded successfully"
+          
+          if grep -q "Loading Mark Linux Recovery" /tmp/uefi-boot.log; then
+            echo "✅ Kernel loading attempted"
+          else
+            echo "⚠️ Kernel loading not observed"
+          fi
+          
+          if grep -q "initrd" /tmp/uefi-boot.log; then
+            echo "✅ Initramfs loaded"
+          else
+            echo "⚠️ Initramfs load not observed"
+          fi
+
+  bios-boot-kvm:
+    name: BIOS Boot Test (KVM)
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download recovery image
+        uses: actions/download-artifact@v4
+        with:
+          name: recovery-image-${{ github.run_id }}
+          path: /tmp
+      - name: Verify KVM
+        run: |
+          ls -la /dev/kvm
+          kvm-ok
+      - name: Run BIOS boot test (KVM)
+        run: |
+          set -e
+          cd /tmp
+          echo "Starting BIOS boot test with KVM..."
+          timeout 180 qemu-system-x86_64 \
+            -enable-kvm \
+            -cpu host \
+            -m 2G \
+            -drive file=/tmp/mark-recovery.img,format=raw,if=virtio \
+            -boot d \
+            -serial mon:stdio \
+            -no-reboot \
+            -display none \
+            2>&1 | tee /tmp/bios-boot.log
+          
+          echo "=== BIOS Boot Test Log ==="
+          cat /tmp/bios-boot.log
+          
+          if ! grep -q "Welcome to GRUB" /tmp/bios-boot.log; then
+            echo "❌ GRUB did not load"
+            exit 1
+          fi
+          echo "✅ GRUB loaded successfully"
+
+  lvm-operational:
+    name: LVM Operational Validation
+    runs-on: [self-hosted, linux, lvm]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify LVM capabilities
+        run: |
+          echo "=== LVM Version ==="
+          lvm version
+          echo "=== Device Mapper ==="
+          dmsetup version
+          echo "=== /dev/mapper ==="
+          ls -la /dev/mapper/
+          echo "=== udev ==="
+          which udevadm
+          udevadm info --query=all --name=/dev/mapper/control
+          echo "=== KVM ==="
+          ls -la /dev/kvm 2>/dev/null || echo "KVM NOT AVAILABLE"
+      - name: Create disposable test disk
+        run: |
+          dd if=/dev/zero of=/tmp/lvm-validation.img bs=1G count=20
+      - name: Partition disk
+        run: |
+          sudo sgdisk -Z /tmp/lvm-validation.img
+          sudo sgdisk -n 1:0:+100M -t 1:ef00 -c 1:MARK-EFI /tmp/lvm-validation.img
+          sudo sgdisk -n 2:0:+1M -t 2:ef02 -c 2:MARK-BIOS-BOOT /tmp/lvm-validation.img
+          sudo sgdisk -n 3:0:+4G -t 3:8300 -c 3:MARK-RECOVERY /tmp/lvm-validation.img
+          sudo sgdisk -n 4:0:0 -t 4:8e00 -c 4:MARK-LVM /tmp/lvm-validation.img
+      - name: Refresh loop device
+        run: |
+          LOOP_DEV=$(sudo losetup -f --show -P /tmp/lvm-validation.img)
+          echo "LOOP_DEV=$LOOP_DEV" >> $GITHUB_ENV
+      - name: Create PV
+        run: |
+          sudo pvcreate ${LOOP_DEV}p4
+      - name: Create VG
+        run: |
+          sudo vgcreate mark-vg ${LOOP_DEV}p4
+      - name: Create thin pool
+        run: |
+          sudo lvcreate -n mark-pool -l 100%FREE mark-vg
+          sudo lvconvert -y --type thin-pool mark-vg/mark-pool
+      - name: Create LVs
+        run: |
+          sudo lvcreate -n lv-root -L 4G mark-vg
+          sudo lvcreate -n lv-home -L 2G mark-vg
+          sudo lvcreate -n lv-swap -L 1G mark-vg
+          sudo lvcreate -n lv-recovery -L 2G mark-vg
+      - name: Verify device nodes
+        run: |
+          echo "=== /dev/mapper after LV creation ==="
+          ls -la /dev/mapper/
+          echo "=== LVs ==="
+          sudo lvs
+          echo "=== VGs ==="
+          sudo vgs
+          echo "=== PVs ==="
+          sudo pvs
+      - name: Format filesystems
+        run: |
+          sudo mkfs.ext4 -L MARK-ROOT /dev/mark-vg/lv-root
+          sudo mkfs.ext4 -L MARK-HOME /dev/mark-vg/lv-home
+          sudo mkswap -L MARK-SWAP /dev/mark-vg/lv-swap
+          sudo mkfs.ext4 -L MARK-RECOVERY /dev/mark-vg/lv-recovery
+      - name: Mount and test
+        run: |
+          sudo mkdir -p /mnt/root /mnt/home /mnt/recovery
+          sudo mount /dev/mark-vg/lv-root /mnt/root
+          sudo mount /dev/mark-vg/lv-home /mnt/home
+          sudo mount /dev/mark-vg/lv-recovery /mnt/recovery
+          echo "test" | sudo tee /mnt/root/test.txt
+          echo "test" | sudo tee /mnt/home/test.txt
+          echo "test" | sudo tee /mnt/recovery/test.txt
+          sudo umount /mnt/root /mnt/home /mnt/recovery
+      - name: Create snapshot
+        run: |
+          sudo lvcreate -s -n lv-root-snap -L 1G mark-vg/lv-root
+      - name: Test rollback
+        run: |
+          sudo lvconvert --merge mark-vg/lv-root-snap
+          # Note: merge happens on next activation
+          echo "Snapshot merge initiated (would complete on next boot)"
+      - name: Cleanup
+        run: |
+          set +e
+          sudo lvremove -y mark-vg/lv-root 2>/dev/null || true
+          sudo lvremove -y mark-vg/lv-home 2>/dev/null || true
+          sudo lvremove -y mark-vg/lv-swap 2>/dev/null || true
+          sudo lvremove -y mark-vg/lv-recovery 2>/dev/null || true
+          sudo lvremove -y mark-vg/mark-pool 2>/dev/null || true
+          sudo vgremove -y mark-vg 2>/dev/null || true
+          sudo pvremove -y ${LOOP_DEV}p4 2>/dev/null || true
+          sudo losetup -d $LOOP_DEV 2>/dev/null || true
+          rm -f /tmp/lvm-validation.img
+
+  privileged-summary:
+    name: Privileged Tests Summary
+    runs-on: ubuntu-latest
+    needs: [uefi-boot-kvm, bios-boot-kvm, lvm-operational]
+    if: always()
+    steps:
+      - name: Summarize privileged test results
+        run: |
+          echo "=== Privileged Tests Summary ==="
+          echo "UEFI Boot (KVM): ${{ needs.uefi-boot-kvm.result }}"
+          echo "BIOS Boot (KVM): ${{ needs.bios-boot-kvm.result }}"
+          echo "LVM Operational: ${{ needs.lvm-operational.result }}"
+          
+          if [ "${{ needs.uefi-boot-kvm.result }}" != "success" ] || \
+             [ "${{ needs.bios-boot-kvm.result }}" != "success" ] || \
+             [ "${{ needs.lvm-operational.result }}" != "success" ]; then
+            echo "::error::Some privileged tests failed"
+            exit 1
+          fi
+          echo "All privileged tests passed!"

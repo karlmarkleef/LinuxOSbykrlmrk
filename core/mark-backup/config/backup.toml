@@ -1,0 +1,112 @@
+# Mark Linux Restic Backup Configuration
+# This file should be installed to /etc/mark/backup.toml
+
+[backup]
+# Repository path or URL (local path, s3:, sftp:, etc.)
+repository = "/mnt/backup"
+
+# Password command for restic (outputs password to stdout)
+password_command = "/usr/lib/mark/backup/get-password.sh"
+
+# Compression algorithm (zstd, lz4, etc.)
+compression = "zstd"
+
+# Exclude file path
+exclude_file = "/etc/mark/backup/excludes.txt"
+
+# Backup paths (space-separated, supports patterns)
+paths = "/ /boot /etc /home /var/log /var/lib/mark/snapshots /var/lib/mark/mai"
+
+# Tags to apply to backup
+tags = []
+
+# Dry run mode
+dry_run = false
+
+[retention]
+# Keep last N daily snapshots
+keep_daily = 14
+
+# Keep last N weekly snapshots
+keep_weekly = 8
+
+# Keep last N monthly snapshots
+keep_monthly = 12
+
+# Keep last N yearly snapshots
+keep_yearly = 0
+
+# Prune after forget
+prune = true
+
+# Protected tags (never auto-deleted)
+protected_tags = [
+    "manual",
+    "recovery-checkpoint",
+    "last-known-good",
+    "pre-update",
+    "mai-checkpoint",
+]
+
+[schedule]
+# Daily backup time (HH:MM)
+daily = "02:00"
+
+# Weekly backup time (Day HH:MM)
+weekly = "Sun 03:00"
+
+# Monthly backup time (DD HH:MM)
+monthly = "01 04:00"
+
+# Randomized delay for timers
+randomized_delay = "30m"
+
+[verification]
+# Run read-data check after backup
+read_data = true
+
+# Deep verification interval (days)
+interval_days = 7
+
+# Run repair on deep verification
+repair = false
+
+[alerts]
+# Alert on failure
+on_failure = ["journal", "email"]
+
+# Alert on success
+on_success = ["journal"]
+
+# Email recipient
+email_recipient = "admin@mark-linux.local"
+
+[credentials]
+# Password command (outputs password to stdout)
+password_command = "/usr/lib/mark/backup/get-password.sh"
+
+# Keyring service name
+keyring_service = "mark-backup"
+
+# Use keyring for password storage
+use_keyring = true
+
+[repository]
+# Expected repository ID (for identity verification)
+expected_id = ""
+
+# Verify identity before operations
+verify_identity = true
+
+# Repository type (local, s3, sftp, etc.)
+repo_type = "local"
+
+[tools]
+# Restic binary path
+restic = "/usr/bin/restic"
+
+# Rclone binary path (for repository sync)
+rclone = "/usr/bin/rclone"
+
+# crudini binary path (for config parsing)
+crudini = "/usr/bin/crudini"

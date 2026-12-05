@@ -1,0 +1,244 @@
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  static-checks:
+    name: Static Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check compilation
+        run: cargo check --workspace --all-targets
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run unit tests
+        run: cargo test --workspace --all-targets
+
+  build-recovery-image:
+    name: Build Recovery Image (Linux)
+    runs-on: ubuntu-latest
+    if: runner.os == 'Linux'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qemu-system-x86 \
+            qemu-efi-aarch64 \
+            ovmf \
+            grub-efi-amd64-bin \
+            grub-pc-bin \
+            xorriso \
+            dosfstools \
+            e2fsprogs \
+            lvm2 \
+            util-linux \
+            coreutils \
+            findutils \
+            sed \
+            gawk \
+            grep \
+            bc \
+            xz-utils \
+            zstd \
+            pigz \
+            cpio \
+            libssl-dev \
+            pkg-config
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build recovery image
+        run: |
+          cargo build --package mark-recovery-usb --release
+          cargo run --package mark-recovery-usb --release -- build --size-gb 8 --output-dir /tmp --name mark-recovery-${{ github.run_id }}
+      - name: Verify image structure
+        run: |
+          ls -la /tmp/mark-recovery.img
+          fdisk -l /tmp/mark-recovery.img
+      - name: Verify partition contents
+        run: |
+          set -e
+          sudo losetup -f --show -P /tmp/mark-recovery.img
+          LOOP_DEV=$(losetup -j /tmp/mark-recovery.img | head -1 | cut -d: -f1)
+          sudo mkdir -p /mnt/efi /mnt/recovery
+          sudo mount ${LOOP_DEV}p1 /mnt/efi
+          sudo mount ${LOOP_DEV}p3 /mnt/recovery
+          echo "=== EFI Partition ==="
+          find /mnt/efi -type f | sort
+          echo "=== Recovery Partition ==="
+          find /mnt/recovery -type f | head -30 | sort
+          echo "=== GRUB Config ==="
+          cat /mnt/efi/EFI/mark/grub.cfg 2>/dev/null || echo "NOT FOUND"
+          cat /mnt/efi/EFI/BOOT/grub.cfg 2>/dev/null || echo "NOT FOUND"
+          sudo umount /mnt/efi
+          sudo umount /mnt/recovery
+          sudo losetup -d $LOOP_DEV
+      - name: Validate GRUB config UUID
+        run: |
+          set -e
+          sudo losetup -f --show -P /tmp/mark-recovery.img
+          LOOP_DEV=$(losetup -j /tmp/mark-recovery.img | head -1 | cut -d: -f1)
+          sudo mkdir -p /mnt/recovery
+          sudo mount ${LOOP_DEV}p3 /mnt/recovery
+          # Get actual filesystem UUID
+          FS_UUID=$(sudo blkid -s UUID -o value ${LOOP_DEV}p3)
+          echo "Filesystem UUID: $FS_UUID"
+          # Check GRUB config
+          GRUB_CFG="/mnt/recovery/boot/grub/grub.cfg"
+          if [ -f "$GRUB_CFG" ]; then
+            grep -q "search --no-floppy --fs-uuid --set=root $FS_UUID" "$GRUB_CFG" && echo "✅ GRUB config UUID matches" || (echo "❌ GRUB config UUID mismatch" && exit 1)
+            grep -q "root=UUID=$FS_UUID" "$GRUB_CFG" && echo "✅ GRUB root UUID matches" || (echo "❌ GRUB root UUID mismatch" && exit 1)
+          else
+            echo "❌ GRUB config not found"
+            exit 1
+          fi
+          sudo umount /mnt/recovery
+          sudo losetup -d $LOOP_DEV
+      - name: Upload image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-image-${{ github.run_id }}
+          path: /tmp/mark-recovery.img
+          retention-days: 7
+
+  boot-test-uefi:
+    name: UEFI Boot Test (TCG)
+    runs-on: ubuntu-latest
+    if: runner.os == 'Linux'
+    needs: build-recovery-image
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: recovery-image-${{ github.run_id }}
+          path: /tmp
+      - name: Install QEMU and OVMF
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-efi-aarch64 ovmf
+      - name: Run UEFI boot test (TCG)
+        run: |
+          set -e
+          timeout 120 qemu-system-x86_64 \
+            -accel tcg \
+            -cpu qemu64 \
+            -m 2G \
+            -bios /usr/share/edk2/x64/OVMF.fd \
+            -drive file=/tmp/mark-recovery.img,format=raw,if=virtio \
+            -boot d \
+            -serial mon:stdio \
+            -no-reboot \
+            -display none \
+            2>&1 | tee /tmp/uefi-boot.log
+          
+          # Verify GRUB loaded
+          if ! grep -q "Welcome to GRUB" /tmp/uefi-boot.log; then
+            echo "❌ GRUB did not load"
+            exit 1
+          fi
+          echo "✅ GRUB loaded successfully"
+
+  boot-test-bios:
+    name: BIOS Boot Test (TCG)
+    runs-on: ubuntu-latest
+    if: runner.os == 'Linux'
+    needs: build-recovery-image
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: recovery-image-${{ github.run_id }}
+          path: /tmp
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86
+      - name: Run BIOS boot test (TCG)
+        run: |
+          set -e
+          timeout 120 qemu-system-x86_64 \
+            -accel tcg \
+            -cpu qemu64 \
+            -m 2G \
+            -drive file=/tmp/mark-recovery.img,format=raw,if=virtio \
+            -boot d \
+            -serial mon:stdio \
+            -no-reboot \
+            -display none \
+            2>&1 | tee /tmp/bios-boot.log
+          
+          # Verify GRUB loaded
+          if ! grep -q "Welcome to GRUB" /tmp/bios-boot.log; then
+            echo "❌ GRUB did not load"
+            exit 1
+          fi
+          echo "✅ GRUB loaded successfully"
+
+  # Summary job
+  summary:
+    name: CI Summary
+    runs-on: ubuntu-latest
+    needs: [static-checks, unit-tests, build-recovery-image, boot-test-uefi, boot-test-bios]
+    if: always()
+    steps:
+      - name: Summarize results
+        run: |
+          echo "=== CI Summary ==="
+          echo "Static checks: ${{ needs.static-checks.result }}"
+          echo "Unit tests: ${{ needs.unit-tests.result }}"
+          echo "Build recovery image: ${{ needs.build-recovery-image.result }}"
+          echo "UEFI boot test: ${{ needs.boot-test-uefi.result }}"
+          echo "BIOS boot test: ${{ needs.boot-test-bios.result }}"
+          if [ "${{ needs.static-checks.result }}" != "success" ] || \
+             [ "${{ needs.unit-tests.result }}" != "success" ] || \
+             [ "${{ needs.build-recovery-image.result }}" != "success" ]; then
+            echo "::error::Critical CI checks failed"
+            exit 1
+          fi
+          echo "All critical checks passed"

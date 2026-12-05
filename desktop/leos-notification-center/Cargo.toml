@@ -1,0 +1,12 @@
+[package]
+name = "leos-notification-center"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "LEOS Notification Center — mako-backed notification history for Mark Linux"
+
+[dependencies]
+gtk4 = { workspace = true }
+glib = { workspace = true }
+serde_json = "1"
+leos-design = { path = "../leos-design" }
