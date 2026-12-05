@@ -19,16 +19,16 @@ find /boot -name "vmlinuz*" 2>/dev/null || echo "None found in /boot"
 
 echo ""
 echo "=== Build scripts ==="
-ls -la /mnt/h/LinuxOSbykrlmrk/build_recovery2.sh 2>&1
-ls -la /mnt/h/LinuxOSbykrlmrk/build_iso2.sh 2>&1
+ls -la /mnt/h/LinuxOSbykrlmrk/scripts/build/build_recovery2.sh 2>&1
+ls -la /mnt/h/LinuxOSbykrlmrk/scripts/build/build_iso2.sh 2>&1
 
 echo ""
 echo "=== build_recovery2.sh content ==="
-cat /mnt/h/LinuxOSbykrlmrk/build_recovery2.sh
+cat /mnt/h/LinuxOSbykrlmrk/scripts/build/build_recovery2.sh
 
 echo ""
 echo "=== build_iso2.sh content ==="
-cat /mnt/h/LinuxOSbykrlmrk/build_iso2.sh
+cat /mnt/h/LinuxOSbykrlmrk/scripts/build/build_iso2.sh
 
 echo ""
 echo "=== Source: kernel.rs kernel acquisition ==="

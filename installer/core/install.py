@@ -585,7 +585,95 @@ class Installer:
             self.chroot_run(["/usr/bin/chpasswd"], input_text=f"{self.config.username}:{self.password}\n")
             self.chroot_run(["/usr/bin/locale-gen"])
             self.chroot_run(["/usr/bin/systemctl", "daemon-reload"])
+            self._ensure_mkinitcpio_presets()
             self.chroot_run(["/usr/bin/mkinitcpio", "-P"])
+
+    def _ensure_mkinitcpio_presets(self) -> None:
+        """Ensure mkinitcpio preset files exist before generating initramfs.
+
+        The live rootfs is copied verbatim from the live ISO. The ``linux``
+        package in this build ships no ``etc/`` files, so
+        ``/etc/mkinitcpio.d/`` may be empty. ``mkinitcpio -P`` requires at
+        least one preset file; without it the command fails with
+        ``No presets found in /etc/mkinitcpio.d``.
+
+        Kernel versions are detected dynamically from
+        ``/usr/lib/modules/`` and ``/boot/vmlinuz-*`` — never hardcoded.
+        """
+        preset_dir = self.target_root / "etc" / "mkinitcpio.d"
+        modules_dir = self.target_root / "usr" / "lib" / "modules"
+        boot_dir = self.target_root / "boot"
+
+        existing = sorted(preset_dir.glob("*.preset")) if preset_dir.is_dir() else []
+        if existing:
+            return
+
+        # --- Diagnostics collected for a useful error message ---
+        kernel_versions: list[str] = []
+        if modules_dir.is_dir():
+            for entry in sorted(modules_dir.iterdir()):
+                if entry.is_dir():
+                    kernel_versions.append(entry.name)
+
+        kernel_images: list[str] = []
+        if boot_dir.is_dir():
+            for entry in sorted(boot_dir.glob("vmlinuz*")):
+                kernel_images.append(entry.name)
+
+        if not kernel_versions and not kernel_images:
+            detail = (
+                "No installed kernel found. Cannot generate initramfs presets. "
+                f"Checked {modules_dir} and {boot_dir}. "
+                "Install a kernel package (e.g. 'linux') before running the installer."
+            )
+            raise InstallError(detail)
+
+        # If no module directories were found but kernel images exist,
+        # try to derive kernel version from image name (e.g. vmlinuz-6.1.5-arch1-1)
+        if not kernel_versions and kernel_images:
+            for img in kernel_images:
+                if img.startswith("vmlinuz-"):
+                    kernel_versions.append(img.removeprefix("vmlinuz-"))
+
+        # --- Generate a preset for each detected kernel ---
+        preset_dir.mkdir(parents=True, exist_ok=True)
+        for kver in kernel_versions:
+            # Verify kernel image exists for this version
+            kernel_image = boot_dir / "vmlinuz-linux"
+            if not kernel_image.is_file():
+                # Try versioned name
+                kernel_image = boot_dir / f"vmlinuz-{kver}"
+            if not kernel_image.is_file():
+                raise InstallError(
+                    f"Kernel image not found for version {kver}. "
+                    f"Checked {boot_dir / 'vmlinuz-linux'} and {boot_dir / f'vmlinuz-{kver}'}."
+                )
+
+            # Verify kernel modules exist for this version
+            kmod_dir = modules_dir / kver
+            if not kmod_dir.is_dir():
+                raise InstallError(
+                    f"Kernel modules not found at {kmod_dir} for version {kver}."
+                )
+
+            preset_path = preset_dir / "linux.preset"
+            preset_content = (
+                "# mkinitcpio preset file for the 'linux' package\n"
+                "\n"
+                'ALL_config="/etc/mkinitcpio.conf"\n'
+                'ALL_kver="/boot/vmlinuz-linux"\n'
+                "\n"
+                "PRESETS=('default' 'fallback')\n"
+                "\n"
+                'default_config="/etc/mkinitcpio.conf"\n'
+                'default_image="/boot/initramfs-linux.img"\n'
+                "\n"
+                'fallback_config="/etc/mkinitcpio.conf"\n'
+                'fallback_image="/boot/initramfs-linux-fallback.img"\n'
+                'fallback_options="-S autodetect"\n'
+            )
+            preset_path.write_text(preset_content, encoding="utf-8")
+            preset_path.chmod(0o644)
 
     def _install_bootloader(self) -> None:
         has_efi = Path("/sys/firmware/efi").is_dir()

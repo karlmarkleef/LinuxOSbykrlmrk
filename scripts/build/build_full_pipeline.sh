@@ -5,7 +5,7 @@ losetup -D 2>/dev/null || true
 sleep 1
 
 echo "=== BUILDING RECOVERY IMAGE ==="
-bash /mnt/h/LinuxOSbykrlmrk/build_recovery2.sh 2>&1
+bash /mnt/h/LinuxOSbykrlmrk/scripts/build/build_recovery2.sh 2>&1
 
 echo "=== VERIFYING TMP FILES ==="
 ls -la /tmp/mark-recovery-initramfs.img /tmp/mark-recovery-kernel
@@ -21,7 +21,7 @@ echo "Live squashfs located matches: $(grep -c "Live squashfs located" /tmp/init
 echo "Live root mount completed matches: $(grep -c "Live root mount completed" /tmp/initramfs_check/root/init)"
 
 echo "=== BUILDING ISO ==="
-bash /mnt/h/LinuxOSbykrlmrk/build_iso2.sh 2>&1
+bash /mnt/h/LinuxOSbykrlmrk/scripts/build/build_iso2.sh 2>&1
 
 echo "=== COPYING TO VERSIONED PATH ==="
 cp /mnt/h/LinuxOSbykrlmrk/builds/iso/Mark-Linux-0.0.3_dev-021226_11911-M4.14.3.iso /mnt/h/LinuxOSbykrlmrk/builds/iso/Mark-Linux-0.0.3_dev-021226_11911-M4.14.3.3.2.2.iso
