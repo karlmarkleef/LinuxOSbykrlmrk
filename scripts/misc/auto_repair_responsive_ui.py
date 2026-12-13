@@ -460,7 +460,7 @@ class FrameworkDetector:
                 for fw, patterns in self.framework_patterns.items():
                     if "use_statements" in patterns:
                         for stmt in patterns["use_statements"]:
-                            if stmt in f:
+                            if stmt in content:
                                 if fw not in framework_counts:
                                     framework_counts[fw] = {"count": 0, "evidence": []}
                                 framework_counts[fw]["count"] += 1
@@ -469,7 +469,7 @@ class FrameworkDetector:
                 # Check imports
                 if "imports" in self.framework_patterns.get(Framework.RUST_EGUI, {}):
                     for imp in self.framework_patterns[Framework.RUST_EGUI]["imports"]:
-                        if f"use {imp}" in f or f"import {imp}" in f:
+                        if f"use {imp}" in content or f"import {imp}" in content:
                             framework_counts.setdefault(Framework.RUST_EGUI, {"count": 0, "evidence": []})
                             framework_counts[Framework.RUST_EGUI]["count"] += 1
                             framework_counts[Framework.RUST_EGUI]["evidence"].append(f"use {imp} in {rs_file.name}")
@@ -1009,7 +1009,7 @@ class AutoRepairPipeline:
         for app in apps:
             fw = app.primary_framework.value if app.primary_framework else "UNKNOWN"
             conf = app.framework_detections[0].confidence if app.framework_detections else 0
-            print(f"  {app.name}: {fw} (confidence: {confidence:.2f})")
+            print(f"  {app.name}: {fw} (confidence: {conf:.2f})")
         
         print("\n=== Applying Repairs ===")
         for app in apps:

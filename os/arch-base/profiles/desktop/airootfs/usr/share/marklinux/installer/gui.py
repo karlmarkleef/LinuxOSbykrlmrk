@@ -105,7 +105,9 @@ def detect_recommended_profile() -> str:
     return "Balanced"
 
 
-def collect_settings(default_profile: str) -> tuple[str, str, str, str, str] | None:
+def collect_settings(
+    disk: dict[str, object], default_profile: str
+) -> tuple[str, str, str, str, str] | None:
     full_name = zenity(
         "--entry", "--title", INSTALLER_TITLE, "--width", "520",
         "--text", "Full name (for the account):", "--entry-text", "Mark",
@@ -299,7 +301,7 @@ def main() -> int:
     if disk is None:
         return 0
     default_profile = detect_recommended_profile()
-    settings = collect_settings(default_profile)
+    settings = collect_settings(disk, default_profile)
     if settings is None:
         return 0
     status = launch_backend(disk, settings)
