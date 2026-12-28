@@ -29,6 +29,6 @@ MCP_LOG_DIR="${HOME}/.local/share/marklinux/mcp/benchmarks"
 mkdir -p "$MCP_LOG_DIR"
 LOG="${MCP_LOG_DIR}/$(basename "$EXE").$(date -u +%Y%m%dT%H%M%SZ).log"
 
-MARKOHUD=1 mark-win-launch "$EXE" "${@:2}" 2>&1 | tee "$LOG"
+MANGOHUD=1 mark-win-launch "$EXE" "${@:2}" 2>&1 | tee "$LOG"
 
 exit "${PIPESTATUS[0]}"
