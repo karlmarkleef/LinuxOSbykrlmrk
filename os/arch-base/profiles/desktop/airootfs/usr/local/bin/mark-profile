@@ -6,8 +6,8 @@ if [[ "$profile" == "auto" ]]; then
   profile="balanced"
   if [[ -r "$preference" ]]; then
     read -r profile <"$preference" || true
-  fi
-  if command -v mark-hardware >/dev/null 2>&1; then
+    profile="${profile:-balanced}"
+  elif command -v mark-hardware >/dev/null 2>&1; then
     detected="$(mark-hardware --profile-name 2>/dev/null || true)"
     case "${detected:-Balanced}" in
       "Ultra Lite") profile="ultra-lite" ;;
