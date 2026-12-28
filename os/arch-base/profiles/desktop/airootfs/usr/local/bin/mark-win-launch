@@ -133,7 +133,7 @@ export WINE_LARGE_ADDRESS_AWARE=1
 export WINEESYNC=1          # eventfd-based synchronization (faster than wineserver mutex)
 export WINEFSYNC=1          # futex-based sync (needs kernel 5.16+, falls back to esync)
 # Vulkan
-export VK_ICD_FILENAMES=""  # let Vulkan loader auto-detect
+unset VK_ICD_FILENAMES  # let Vulkan loader auto-detect
 # NVIDIA
 export __GL_SHADER_DISK_CACHE=1
 export __GL_SHADER_DISK_CACHE_PATH="${PREFIX_DIR}/shader-cache"
