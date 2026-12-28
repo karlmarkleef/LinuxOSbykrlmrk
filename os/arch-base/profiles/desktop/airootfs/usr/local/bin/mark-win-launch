@@ -58,9 +58,9 @@ PE_CAN_NATIVE=true
 PE_SUBSYSTEM="windows_gui"
 if _has mark-pe-inspect; then
   PE_JSON=$(mark-pe-inspect "$EXE" 2>/dev/null || echo '{}')
-  PE_ARCH=$(python3 -c "import sys,json; d=json.loads('''${PE_JSON}'''); print(d.get('architecture','x86_64'))" 2>/dev/null || echo "x86_64")
-  PE_CAN_NATIVE=$(python3 -c "import sys,json; d=json.loads('''${PE_JSON}'''); print('true' if d.get('can_run_native',True) else 'false')" 2>/dev/null || echo "true")
-  PE_SUBSYSTEM=$(python3 -c "import sys,json; d=json.loads('''${PE_JSON}'''); print(d.get('subsystem','windows_gui'))" 2>/dev/null || echo "windows_gui")
+  PE_ARCH=$(PE_JSON="$PE_JSON" python3 -c "import json, os; d=json.loads(os.environ.get('PE_JSON', '{}')); print(d.get('architecture', 'x86_64'))" 2>/dev/null || echo "x86_64")
+  PE_CAN_NATIVE=$(PE_JSON="$PE_JSON" python3 -c "import json, os; d=json.loads(os.environ.get('PE_JSON', '{}')); print('true' if d.get('can_run_native', True) else 'false')" 2>/dev/null || echo "true")
+  PE_SUBSYSTEM=$(PE_JSON="$PE_JSON" python3 -c "import json, os; d=json.loads(os.environ.get('PE_JSON', '{}')); print(d.get('subsystem', 'windows_gui'))" 2>/dev/null || echo "windows_gui")
 fi
 
 if [[ "$PE_CAN_NATIVE" == "false" ]]; then
