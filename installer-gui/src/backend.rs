@@ -1,5 +1,4 @@
 //! Real installation process backend.
-//!
 //! The graphical front end never partitions or formats anything itself. It
 //! writes a one-time ERASE token, starts the real Python engine through the
 //! existing polkit wrapper, streams its output, and reports the result.
