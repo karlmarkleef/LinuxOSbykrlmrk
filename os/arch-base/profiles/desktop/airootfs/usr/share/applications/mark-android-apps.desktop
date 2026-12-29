@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Android Apps (MAI)
+GenericName=Android Application Launcher
+Comment=Launch Android applications through the Mark Android Integration service
+Exec=/usr/local/bin/mark-android-launch
+Icon=phone
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true
+Keywords=Android;APK;MAI;Waydroid;

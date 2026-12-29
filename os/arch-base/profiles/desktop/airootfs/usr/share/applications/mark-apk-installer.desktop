@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=MAI APK Installer
+GenericName=Android Package Installer
+Comment=Inspect and review Android APK signatures and permissions before installation
+Exec=/usr/local/bin/mark-apk-review-install -- %f
+Icon=system-software-install
+Terminal=false
+NoDisplay=true
+Categories=System;PackageManager;
+MimeType=application/vnd.android.package-archive;
+StartupNotify=true

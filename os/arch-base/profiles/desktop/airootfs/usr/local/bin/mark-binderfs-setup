@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Idempotent Android binderfs mount and single-mount pre-allocator for Mark Linux / MAI.
+#
+# Arch linux-zen 7.3.x builds Rust Binder (CONFIG_ANDROID_BINDER_IPC_RUST=y)
+# into the kernel, advertising the "binder" pseudo-filesystem in
+# /proc/filesystems. Older 6.x kernels may provide binder_linux as a loadable
+# module instead.
+#
+# Linux binderfs (drivers/android/binderfs.c and rust_binderfs) accepts only
+# "stats=global" (initial user namespace) and "max=<N>" mount options — NOT
+# "mode=". This helper mounts /dev/binderfs with stats=global when allowed,
+# falls back to default binderfs options if stats=global is rejected, and
+# pre-allocates anbox-binder, anbox-vndbinder, and anbox-hwbinder via the
+# BINDER_CTL_ADD ioctl so Waydroid sees all three /dev/anbox-* nodes present
+# and never shadows the stats=global mount with a second /dev/binderfs mount.
+# Never blocks desktop boot if the booted kernel lacks binder support.
+set -Eeuo pipefail
+
+log() {
+  logger -t mark-binderfs -- "$*" 2>/dev/null || true
+}
+
+binderfs_available() {
+  grep -Eq '^[[:space:]]*nodev[[:space:]]+binder$' /proc/filesystems 2>/dev/null
+}
+
+binfmt_misc_available() {
+  grep -Eq '^[[:space:]]*nodev[[:space:]]+binfmt_misc$' /proc/filesystems 2>/dev/null
+}
+
+setup_binfmt_misc() {
+  # Arch linux-zen compiles CONFIG_BINFMT_MISC=m; load the module and mount
+  # /proc/sys/fs/binfmt_misc on the host so Waydroid LXC (without CAP_SYS_MODULE)
+  # can register ARM32/ARM64 libndk_translation binfmt handlers. Never fatal.
+  if ! binfmt_misc_available; then
+    if command -v modprobe >/dev/null 2>&1; then
+      if ! modprobe -q binfmt_misc 2>/dev/null; then
+        log "Optional kernel module binfmt_misc could not be loaded; ARM Native Bridge binfmt_misc unavailable."
+      fi
+    fi
+  fi
+
+  if binfmt_misc_available && [[ -d /proc/sys/fs/binfmt_misc ]] && [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    if ! mountpoint -q /proc/sys/fs/binfmt_misc; then
+      if ! mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc 2>/dev/null; then
+        log "Optional mount of /proc/sys/fs/binfmt_misc did not succeed; continuing boot."
+      fi
+    fi
+  fi
+}
+
+setup_binfmt_misc
+
+if ! binderfs_available; then
+  if command -v modprobe >/dev/null 2>&1; then
+    modprobe -q binder_linux 2>/dev/null || true
+  fi
+fi
+
+if ! binderfs_available; then
+  log "Kernel does not advertise binderfs in /proc/filesystems; Waydroid/MAI Android runtime unavailable."
+  exit 0
+fi
+
+install -d -m 0755 /dev/binderfs
+
+if ! mountpoint -q /dev/binderfs; then
+  if ! mount -t binder -o stats=global binder /dev/binderfs 2>/dev/null; then
+    mount -t binder binder /dev/binderfs
+  fi
+fi
+
+if [[ ! -c /dev/binderfs/binder-control ]]; then
+  log "binderfs mounted at /dev/binderfs but binder-control character device is missing."
+  exit 1
+fi
+
+# Pre-allocate anbox-{binder,vndbinder,hwbinder} via BINDER_CTL_ADD ioctl
+# (_IOWR('b', 1, struct binderfs_device[264]) = 0xC1086201).
+if command -v python3 >/dev/null 2>&1; then
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
+import errno
+import fcntl
+import os
+
+BINDER_CTL_ADD = (3 << 30) | (264 << 16) | (98 << 8) | 1
+CTL_PATH = "/dev/binderfs/binder-control"
+NODES = ("anbox-binder", "anbox-vndbinder", "anbox-hwbinder")
+
+fd = os.open(CTL_PATH, os.O_RDWR)
+try:
+    for name in NODES:
+        raw = name.encode("ascii")
+        buf = bytearray(264)
+        buf[: len(raw)] = raw
+        try:
+            fcntl.ioctl(fd, BINDER_CTL_ADD, buf, True)
+        except OSError as exc:
+            if exc.errno != errno.EEXIST:
+                raise
+finally:
+    os.close(fd)
+PY
+fi
+
+# Harden binder-control (root-only 0600); never symlink binder-control or binder_logs into /dev/.
+chown 0:0 /dev/binderfs/binder-control
+chmod 0600 /dev/binderfs/binder-control
+
+# Expose strictly the three Android binder char nodes needed by Waydroid/gbinder.
+for node in anbox-binder anbox-vndbinder anbox-hwbinder; do
+  if [[ ! -c "/dev/binderfs/$node" ]]; then
+    log "Expected binderfs node missing after pre-allocation: /dev/binderfs/$node"
+    exit 1
+  fi
+  chown 0:0 "/dev/binderfs/$node"
+  chmod 0666 "/dev/binderfs/$node"
+  ln -sfn "/dev/binderfs/$node" "/dev/$node"
+done
+
+log "binderfs ready at /dev/binderfs (single-mount stats=global preserved; anbox-{binder,vndbinder,hwbinder} pre-allocated)."

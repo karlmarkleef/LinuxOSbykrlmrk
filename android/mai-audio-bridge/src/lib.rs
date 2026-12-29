@@ -17,13 +17,12 @@ pub use self::pulseaudio_backend::PulseAudioBackend;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
+use tracing::error;
 use uuid::Uuid;
 
 /// Result type for audio bridge operations
@@ -70,21 +69,18 @@ pub enum AudioBridgeError {
 }
 
 /// Audio sample format
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum SampleFormat {
     S16LE,
     S24LE,
     S32LE,
+    #[default]
     F32LE,
     F64LE,
     U8,
 }
 
 impl SampleFormat {
-    pub fn default() -> Self {
-        SampleFormat::F32LE
-    }
-
     /// Bytes per sample for this interleaved sample format.
     pub fn bytes_per_sample(&self) -> usize {
         match self {
@@ -99,21 +95,16 @@ impl SampleFormat {
 }
 
 /// Audio channel layout
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ChannelLayout {
     Mono,
+    #[default]
     Stereo,
     Quad,
     Surround40,
     Surround51,
     Surround71,
     Custom(u32),
-}
-
-impl Default for ChannelLayout {
-    fn default() -> Self {
-        ChannelLayout::Stereo
-    }
 }
 
 /// Audio stream format
@@ -386,7 +377,7 @@ impl AudioStream {
     }
 
     pub fn format(&self) -> AudioFormat {
-        self.state.format.clone()
+        self.state.format
     }
 
     pub fn direction(&self) -> DeviceDirection {
@@ -593,18 +584,19 @@ pub trait AudioBackend: Send + Sync {
     }
 }
 
-/// PipeWire backend
+// PipeWire backend
 
-/// PulseAudio backend
+// PulseAudio backend
 
-/// Android audio integration
+// Android audio integration
 
-/// Audio stream types
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+// Audio stream types
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum AudioStreamType {
     VoiceCall = 0,
     System = 1,
     Ring = 2,
+    #[default]
     Music = 3,
     Alarm = 4,
     Notification = 5,
@@ -613,12 +605,6 @@ pub enum AudioStreamType {
     DTMF = 8,
     TTS = 9,
     Accessibility = 10,
-}
-
-impl Default for AudioStreamType {
-    fn default() -> Self {
-        AudioStreamType::Music
-    }
 }
 
 /// Audio focus gain types
@@ -668,7 +654,7 @@ mod tests {
             format: SampleFormat::S16LE,
             ..fmt
         };
-        assert_eq!(mono_s16.frame_size(), 1 * 2);
+        assert_eq!(mono_s16.frame_size(), 2);
 
         let quad_f32 = AudioFormat {
             channels: 4,
@@ -690,19 +676,25 @@ mod tests {
         let valid = AudioFormat::default();
         assert!(valid.validate().is_ok());
 
-        let mut invalid = AudioFormat::default();
-        invalid.sample_rate = 0;
+        let invalid = AudioFormat {
+            sample_rate: 0,
+            ..AudioFormat::default()
+        };
         assert!(matches!(
             invalid.validate().unwrap_err(),
             AudioBridgeError::FormatNotSupported(_)
         ));
 
-        let mut invalid = AudioFormat::default();
-        invalid.channels = 0;
+        let invalid = AudioFormat {
+            channels: 0,
+            ..AudioFormat::default()
+        };
         assert!(invalid.validate().is_err());
 
-        let mut invalid = AudioFormat::default();
-        invalid.period_size = 0;
+        let invalid = AudioFormat {
+            period_size: 0,
+            ..AudioFormat::default()
+        };
         assert!(invalid.validate().is_err());
     }
 

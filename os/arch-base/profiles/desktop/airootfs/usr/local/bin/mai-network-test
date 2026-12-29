@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Read-only Waydroid/MAI network validation CLI wrapper.
+# Wraps mark-waydroid-net-check with explicit timeout and JSON reporting.
+# Never mutates firewall or sysctl state unless `--apply --yes` is explicitly given.
+set -euo pipefail
+
+TIMEOUT_SECS=20
+JSON_OUT=""
+APPLY_MODE=0
+ASSUME_YES=0
+SHARED_ARGS=()
+SETUP_ONLY_ARGS=()
+
+require_opt_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
+    echo "Option $1 requires a non-flag value" >&2
+    exit 2
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --timeout)
+      require_opt_arg "$@"
+      TIMEOUT_SECS="$2"
+      shift 2
+      ;;
+    --json-out)
+      require_opt_arg "$@"
+      JSON_OUT="$2"
+      shift 2
+      ;;
+    --apply)
+      APPLY_MODE=1
+      shift
+      ;;
+    --yes)
+      ASSUME_YES=1
+      shift
+      ;;
+    --bridge|--nft-table)
+      require_opt_arg "$@"
+      SHARED_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --wait|--egress|--subnet|--state-dir|--backend|--sysctl-conf)
+      require_opt_arg "$@"
+      SETUP_ONLY_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --if-present|--reconcile-guest|--no-sysctl|--dry-run)
+      SETUP_ONLY_ARGS+=("$1")
+      shift
+      ;;
+    --help|-h)
+      cat <<'EOF'
+Usage: mai-network-test [--timeout SECS] [--json-out PATH] [--apply --yes [--wait SECS] [--egress IFACE] [--subnet CIDR] [--state-dir DIR] [--backend auto|nftables|iptables] [--sysctl-conf PATH] [--reconcile-guest] [--if-present] [--no-sysctl] [--dry-run]] [--bridge IFACE] [--nft-table NAME]
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ ! "$TIMEOUT_SECS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "Invalid --timeout value: $TIMEOUT_SECS (expected positive integer)" >&2
+  exit 2
+fi
+
+if [[ "$APPLY_MODE" -eq 0 && ${#SETUP_ONLY_ARGS[@]} -gt 0 ]]; then
+  echo "Setup-only options require --apply --yes: ${SETUP_ONLY_ARGS[*]}" >&2
+  exit 2
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK_BIN="${SCRIPT_DIR}/mark-waydroid-net-check"
+SETUP_BIN="${SCRIPT_DIR}/mark-waydroid-net-setup"
+
+if [[ "$APPLY_MODE" -eq 1 ]]; then
+  if [[ "$ASSUME_YES" -ne 1 ]]; then
+    echo "Refusing to mutate network state without --yes" >&2
+    exit 2
+  fi
+  if [[ ! -f "$SETUP_BIN" ]]; then
+    echo "mark-waydroid-net-setup not found: $SETUP_BIN" >&2
+    exit 127
+  fi
+  timeout "$TIMEOUT_SECS" bash "$SETUP_BIN" --apply --yes "${SHARED_ARGS[@]}" "${SETUP_ONLY_ARGS[@]}"
+fi
+
+if [[ ! -f "$CHECK_BIN" ]]; then
+  echo "mark-waydroid-net-check not found: $CHECK_BIN" >&2
+  exit 127
+fi
+
+CHECK_ARGS=("${SHARED_ARGS[@]}")
+if [[ -n "$JSON_OUT" ]]; then
+  CHECK_ARGS+=("--json-out" "$JSON_OUT")
+fi
+exec timeout "$TIMEOUT_SECS" bash "$CHECK_BIN" "${CHECK_ARGS[@]}"

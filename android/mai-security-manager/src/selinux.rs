@@ -158,7 +158,7 @@ impl SelinuxManager {
                 parts[0].to_string(),
                 parts[1].to_string(),
                 parts[2].to_string(),
-                parts[3].to_string(),
+                parts[3..].join(":"),
             ))
         } else {
             Err(SecurityError::SelinuxContextError(
@@ -197,19 +197,53 @@ impl SelinuxManager {
         self.state == SelinuxState::Enforcing
     }
 
-    /// Get SELinux context for an app
+    /// Get SELinux context for an app.
+    ///
+    /// SELinux contexts are PID-scoped; when SELinux is unavailable on the host
+    /// or no per-app context registry exists, report `"unavailable"` / `"unknown"`
+    /// rather than fabricating an active Android SELinux label.
     pub async fn get_context_for_app(&self, app_id: &str) -> SecurityResult<String> {
-        // In a real implementation, this would query the SELinux context for the app
-        // For now, return a default context
-        Ok("u:r:untrusted_app:s0:c512,c768".to_string())
+        if !self.available {
+            debug!(
+                "SELinux unavailable while querying context for app {}",
+                app_id
+            );
+            return Ok("unavailable".to_string());
+        }
+        debug!("No per-app SELinux context recorded for app {}", app_id);
+        Ok("unknown".to_string())
     }
 }
 
 impl Default for SelinuxManager {
     fn default() -> Self {
-        Self::new().unwrap_or_else(|_| Self {
+        Self::new().unwrap_or(Self {
             available: false,
             state: SelinuxState::Unavailable,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selinux_context_preserves_mcs_categories() {
+        let ctx = SelinuxContext::from_string("u:r:untrusted_app:s0:c512,c768");
+        assert_eq!(ctx.level, "s0:c512,c768");
+        assert_eq!(ctx.as_string(), "u:r:untrusted_app:s0:c512,c768");
+    }
+
+    #[tokio::test]
+    async fn unavailable_selinux_does_not_fabricate_android_context() {
+        let mgr = SelinuxManager {
+            available: false,
+            state: SelinuxState::Unavailable,
+        };
+        assert_eq!(
+            mgr.get_context_for_app("org.example.app").await.unwrap(),
+            "unavailable"
+        );
     }
 }

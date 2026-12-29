@@ -71,9 +71,20 @@ pub struct AndroidDmabufDescriptor {
 impl AndroidDmabufDescriptor {
     /// Validate geometry and format without touching an fd.
     pub fn validate(&self) -> Result<(), GraphicsBridgeError> {
+        if self.surface_id == 0 {
+            return Err(GraphicsBridgeError::DmabufImportFailed(
+                "Android DMA-BUF surface ID must be non-zero".to_string(),
+            ));
+        }
         if self.width == 0 || self.height == 0 {
             return Err(GraphicsBridgeError::DmabufImportFailed(format!(
                 "Android DMA-BUF has zero dimensions ({}x{})",
+                self.width, self.height
+            )));
+        }
+        if self.width > i32::MAX as u32 || self.height > i32::MAX as u32 {
+            return Err(GraphicsBridgeError::DmabufImportFailed(format!(
+                "Android DMA-BUF dimensions exceed Wayland's signed range ({}x{})",
                 self.width, self.height
             )));
         }
@@ -87,7 +98,15 @@ impl AndroidDmabufDescriptor {
         // compressed modifiers are exempt: their row pitch is not required to
         // be width * bytes_per_pixel.
         if self.modifier == 0 {
-            let minimum = self.width.saturating_mul(self.format.bytes_per_pixel());
+            let minimum = self
+                .width
+                .checked_mul(self.format.bytes_per_pixel())
+                .ok_or_else(|| {
+                    GraphicsBridgeError::DmabufImportFailed(format!(
+                        "Android DMA-BUF row size overflows for width {} and format {:?}",
+                        self.width, self.format
+                    ))
+                })?;
             if self.stride < minimum {
                 return Err(GraphicsBridgeError::DmabufImportFailed(format!(
                     "Android DMA-BUF stride {} is smaller than the minimum {} bytes for {}x{:?}",
@@ -141,9 +160,10 @@ impl AndroidDmabufDescriptor {
 
     /// Parse and validate a header.
     pub fn parse(bytes: &[u8]) -> Result<Self, GraphicsBridgeError> {
-        if bytes.len() < ANDROID_DMABUF_HEADER_LEN {
+        if bytes.len() != ANDROID_DMABUF_HEADER_LEN {
             return Err(GraphicsBridgeError::DmabufImportFailed(format!(
-                "Android DMA-BUF datagram too short: {} bytes",
+                "Android DMA-BUF header must be exactly {} bytes, got {}",
+                ANDROID_DMABUF_HEADER_LEN,
                 bytes.len()
             )));
         }
@@ -778,5 +798,44 @@ mod tests {
         // A tiled/compressed modifier is exempt from the linear minimum.
         bad.modifier = 0x0100_0000_0000_0002;
         assert!(AndroidDmabufDescriptor::parse(&bad.encode()).is_ok());
+    }
+
+    #[test]
+    fn descriptor_rejects_zero_surface_id_and_wayland_dimension_overflow() {
+        let mut bad = descriptor();
+        bad.surface_id = 0;
+        assert!(matches!(
+            bad.validate(),
+            Err(GraphicsBridgeError::DmabufImportFailed(_))
+        ));
+
+        let mut bad = descriptor();
+        bad.width = i32::MAX as u32 + 1;
+        assert!(matches!(
+            bad.validate(),
+            Err(GraphicsBridgeError::DmabufImportFailed(_))
+        ));
+    }
+
+    #[test]
+    fn descriptor_rejects_linear_row_size_overflow() {
+        let mut bad = descriptor();
+        bad.width = i32::MAX as u32;
+        bad.stride = u32::MAX;
+        bad.modifier = 0;
+        assert!(matches!(
+            bad.validate(),
+            Err(GraphicsBridgeError::DmabufImportFailed(_))
+        ));
+    }
+
+    #[test]
+    fn descriptor_parser_rejects_trailing_bytes() {
+        let mut bytes = descriptor().encode().to_vec();
+        bytes.push(0);
+        assert!(matches!(
+            AndroidDmabufDescriptor::parse(&bytes),
+            Err(GraphicsBridgeError::DmabufImportFailed(_))
+        ));
     }
 }

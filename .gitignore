@@ -75,6 +75,13 @@ builds/
 dist/
 release/
 
+# Keep these source build drivers visible; the broad `build/` rule also matches
+# the scripts/build source directory.
+!scripts/build/
+scripts/build/*
+!scripts/build/build-desktop-iso.sh
+!scripts/build/build-mai-package-service.sh
+
 # ======================
 # Temporary Files
 # ======================
@@ -138,3 +145,57 @@ os/arch-base/profiles/desktop/airootfs/etc/skel/.config/quickshell/
 
 # Nếu vẫn lỗi thì bỏ luôn rootfs build
 os/arch-base/profiles/desktop/airootfs/etc/
+
+# ======================
+# GitHub-Incompatible Large Trees, Nested Git/Repo & Build Outputs
+# ======================
+# Upstream AOSP minimal checkout (~37 GB, .repo/, multi-GB .pack, nested .git)
+/aosp-minimal/
+
+# Upstream Linux kernel source trees & compiled kernel modules (~9.5 GB, nested .git)
+# Keep custom Mark Linux fragments in /kernel/configs/ trackable.
+/kernel/linux/
+/kernel/linux-gregkh/
+/kernel/linux-source-*/
+/kernel/build/
+/kernel/install/
+
+# VMware virtual machines & runtime metadata
+/MAI/VMs/
+*.vmx
+*.vmsn
+*.vmss
+*.scoreboard
+nvram
+
+# Loopback filesystems, raw/squashfs disk images & built Arch repo packages
+*.ext4
+*.raw
+*.qcow
+*.squashfs
+*.pkg.tar*
+*.db.tar*
+*.files.tar*
+
+# Large Android packages & non-redistributable proprietary ARM translators
+# Keep tiny (<25 KB) apksigner unit-test fixtures under android/apk-installer/testdata/.
+*.apk
+!android/apk-installer/testdata/**/*.apk
+*.xapk
+*.apks
+*.obb
+libndk_translation*.so
+libhoudini*.so
+**/bin/houdini
+**/bin/houdini64
+
+# OpenPGP / signing private keyrings & keystores (never upload to GitHub)
+.gnupg*/
+private-keys-v1.d/
+openpgp-revocs.d/
+secring.gpg
+trustdb.gpg
+*.sec
+*.jks
+*.keystore
+

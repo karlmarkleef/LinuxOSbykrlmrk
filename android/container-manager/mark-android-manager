@@ -1,86 +1,52 @@
 #!/usr/bin/env bash
-# mark-android-manager - Waydroid container lifecycle manager for Mark Linux
+# mark-android-manager - Deprecated compatibility stub for Mark Linux Android runtime
 #
-# Phase 5: Android subsystem lifecycle management through the Mark
-# Compatibility Platform. This manager wraps the upstream Waydroid commands
-# instead of implementing an Android container stack of its own.
+# Direct Waydroid container/session/GAPPS mutations from this legacy wrapper are
+# disabled. Android runtime and package lifecycle operations route through the
+# per-user MAI package service (`mai-package-service.service` / `mark-apk`).
 #
 # Usage:
-#   mark-android-manager start
-#   mark-android-manager stop
-#   mark-android-manager restart
 #   mark-android-manager status
-#   mark-android-manager init
-#   mark-android-manager init --gapps
 
 set -Eeuo pipefail
 
 _has() { command -v "$1" &>/dev/null; }
 
-start() {
-  if ! _has waydroid; then
-    echo "waydroid is not installed. Install: sudo pacman -S waydroid" >&2
-    exit 1
-  fi
-  if ! _has lxc; then
-    echo "lxc is not installed. Install: sudo pacman -S lxc" >&2
-    exit 1
-  fi
-  echo "Starting Waydroid Android container..."
-  sudo waydroid start
-  echo "Starting Android session..."
-  sudo waydroid session start
-}
-
-stop() {
-  if ! _has waydroid; then
-    echo "waydroid is not installed. Install: sudo pacman -S waydroid" >&2
-    exit 1
-  fi
-  sudo waydroid session stop || true
-  sudo waydroid stop || true
-}
-
-restart() {
-  stop
-  start
-}
-
 status() {
-  if ! _has waydroid; then
-    echo '{"container":"unavailable"}'
-    return 0
+  if _has mai-package-service; then
+    if out="$(mai-package-service status 2>/dev/null)"; then
+      printf '%s\n' "$out"
+      return 0
+    fi
   fi
-  if waydroid status 2>/dev/null | grep -qi "running"; then
-    echo '{"container":"running"}'
-  else
-    echo '{"container":"stopped"}'
-  fi
+  echo '{"container":"unavailable","managed_by":"mai-package-service"}'
 }
 
-init() {
-  if ! _has waydroid; then
-    echo "waydroid is not installed. Install: sudo pacman -S waydroid" >&2
-    exit 1
-  fi
-  if [[ "${2:-}" == "--gapps" ]]; then
-    sudo waydroid init -s GAPPS
-  else
-    sudo waydroid init
-  fi
+deprecated_mutation() {
+  local action="$1"
+  cat >&2 <<EOF
+mark-android-manager '$action' is disabled to prevent bypassing MAI.
+Use the MAI service and CLI instead:
+  systemctl --user start mai-package-service.service
+  mark-apk status
+  mark-apk diagnostics
+  mark-android-launch
+For one-time Waydroid AOSP image initialization, run 'sudo waydroid init' explicitly (no proprietary GAPPS blobs).
+EOF
+  exit 2
 }
 
 cmd="${1:-status}"
 
 case "$cmd" in
-  start)   start ;;
-  stop)    stop ;;
-  restart) restart ;;
-  status)  status ;;
-  init)    init ;;
+  status)
+    status
+    ;;
+  start|stop|restart|init)
+    deprecated_mutation "$cmd"
+    ;;
   *)
-    echo "Usage: mark-android-manager {start|stop|restart|status|init}" >&2
-    echo "  mark-android-manager init --gapps   Initialize with Google Play services" >&2
+    echo "Usage: mark-android-manager status" >&2
     exit 1
     ;;
 esac

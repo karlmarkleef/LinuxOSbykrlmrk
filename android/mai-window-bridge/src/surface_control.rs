@@ -3,18 +3,13 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tracing::error;
 
-use crate::{
-    AndroidSurface, Position, Size, SurfaceConfig, SurfaceId, Transform, WindowBridgeError,
-};
+use crate::{AndroidSurface, SurfaceConfig, SurfaceId};
 
 /// Result type for surface control operations
 pub type SurfaceControlResult<T> = Result<T, SurfaceControlError>;

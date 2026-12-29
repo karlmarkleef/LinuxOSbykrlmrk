@@ -7,17 +7,12 @@ pub mod android_listener;
 pub mod notification_manager;
 pub mod wayland_notifications;
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tracing::error;
 
 /// Result type for notification bridge operations
 pub type NotificationBridgeResult<T> = Result<T, NotificationBridgeError>;
@@ -172,19 +167,14 @@ impl Default for MediaInfo {
 }
 
 /// Playback state
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum PlaybackState {
+    #[default]
     Playing,
     Paused,
     Stopped,
     Buffering,
     Error,
-}
-
-impl Default for PlaybackState {
-    fn default() -> Self {
-        PlaybackState::Playing
-    }
 }
 
 /// Notification action
@@ -210,8 +200,9 @@ impl Default for NotificationAction {
 }
 
 /// Action type
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ActionType {
+    #[default]
     Default,
     Reply,
     Dismiss,
@@ -220,14 +211,8 @@ pub enum ActionType {
     Custom,
 }
 
-impl Default for ActionType {
-    fn default() -> Self {
-        ActionType::Default
-    }
-}
-
 /// Notification category
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NotificationCategory {
     Alarm,
     Call,
@@ -245,43 +230,28 @@ pub enum NotificationCategory {
     Status,
     System,
     Transport,
+    #[default]
     Other,
 }
 
-impl Default for NotificationCategory {
-    fn default() -> Self {
-        NotificationCategory::Other
-    }
-}
-
 /// Notification priority
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NotificationPriority {
     Min = -2,
     Low = -1,
+    #[default]
     Default = 0,
     High = 1,
     Max = 2,
 }
 
-impl Default for NotificationPriority {
-    fn default() -> Self {
-        NotificationPriority::Default
-    }
-}
-
 /// Notification visibility
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Visibility {
+    #[default]
     Public = 1,
     Private = 0,
     Secret = -1,
-}
-
-impl Default for Visibility {
-    fn default() -> Self {
-        Visibility::Public
-    }
 }
 
 /// Notification flags
@@ -363,20 +333,15 @@ impl Default for NotificationChannel {
 }
 
 /// Notification importance
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NotificationImportance {
     None = 0,
     Min = 1,
     Low = 2,
+    #[default]
     Default = 3,
     High = 4,
     Max = 5,
-}
-
-impl Default for NotificationImportance {
-    fn default() -> Self {
-        NotificationImportance::Default
-    }
 }
 
 /// Audio attributes
@@ -427,8 +392,9 @@ pub struct AudioFlags {
 }
 
 /// Audio usage
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AudioUsage {
+    #[default]
     Unknown = 0,
     Media = 1,
     VoiceCommunication = 2,
@@ -449,12 +415,6 @@ pub enum AudioUsage {
     Safety = 17,
     VehicleStatus = 18,
     Announcement = 19,
-}
-
-impl Default for AudioUsage {
-    fn default() -> Self {
-        AudioUsage::Unknown
-    }
 }
 
 /// Notification configuration

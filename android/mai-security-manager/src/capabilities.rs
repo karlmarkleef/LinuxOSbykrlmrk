@@ -3,7 +3,7 @@
 use crate::{SecurityError, SecurityResult};
 use caps::{CapSet, Capability, CapsHashSet};
 use std::collections::HashSet;
-use tracing::{debug, info, warn};
+use tracing::info;
 
 /// Capability manager for process capability manipulation
 pub struct CapabilityManager {
@@ -49,17 +49,14 @@ impl CapabilityManager {
 
         let mut caps = HashSet::new();
         for line in content.lines() {
-            if line.starts_with("CapEff:")
-                || line.starts_with("CapPrm:")
-                || line.starts_with("CapInh:")
-            {
+            if line.starts_with("CapEff:") {
                 let hex_str = line.split(':').nth(1).unwrap_or("").trim();
                 if let Ok(bitmap) = u64::from_str_radix(hex_str, 16) {
                     for i in 0..64 {
-                        if bitmap & (1 << i) != 0 {
-                            if let Some(cap) = Self::capability_from_value(i) {
-                                caps.insert(cap);
-                            }
+                        if bitmap & (1 << i) != 0
+                            && let Some(cap) = Self::capability_from_value(i)
+                        {
+                            caps.insert(cap);
                         }
                     }
                 }
@@ -68,7 +65,11 @@ impl CapabilityManager {
         Ok(caps)
     }
 
-    /// Convert capability value to Capability enum
+    /// Convert capability value to Capability enum.
+    ///
+    /// Numbers follow `include/uapi/linux/capability.h` (Linux 6.6); they are
+    /// the bit positions of the `CapEff`/`CapPrm`/`CapInh` bitmaps in
+    /// `/proc/<pid>/status`.
     fn capability_from_value(value: u32) -> Option<Capability> {
         match value {
             0 => Some(Capability::CAP_CHOWN),
@@ -88,35 +89,46 @@ impl CapabilityManager {
             14 => Some(Capability::CAP_IPC_LOCK),
             15 => Some(Capability::CAP_IPC_OWNER),
             16 => Some(Capability::CAP_SYS_MODULE),
-            17 => Some(Capability::CAP_SYS_CHROOT),
-            18 => Some(Capability::CAP_SYS_PTRACE),
-            19 => Some(Capability::CAP_SYS_PACCT),
-            20 => Some(Capability::CAP_SYS_ADMIN),
-            21 => Some(Capability::CAP_SYS_BOOT),
-            22 => Some(Capability::CAP_SYS_NICE),
-            23 => Some(Capability::CAP_SYS_RESOURCE),
-            24 => Some(Capability::CAP_SYS_TIME),
-            25 => Some(Capability::CAP_SYS_TTY_CONFIG),
-            26 => Some(Capability::CAP_MKNOD),
-            27 => Some(Capability::CAP_LEASE),
-            28 => Some(Capability::CAP_AUDIT_WRITE),
-            29 => Some(Capability::CAP_AUDIT_CONTROL),
-            30 => Some(Capability::CAP_SETFCAP),
-            31 => Some(Capability::CAP_MAC_OVERRIDE),
-            32 => Some(Capability::CAP_MAC_ADMIN),
-            33 => Some(Capability::CAP_SYSLOG),
-            34 => Some(Capability::CAP_WAKE_ALARM),
-            35 => Some(Capability::CAP_BLOCK_SUSPEND),
-            36 => Some(Capability::CAP_AUDIT_READ),
-            37 => Some(Capability::CAP_PERFMON),
-            38 => Some(Capability::CAP_BPF),
-            39 => Some(Capability::CAP_CHECKPOINT_RESTORE),
+            17 => Some(Capability::CAP_SYS_RAWIO),
+            18 => Some(Capability::CAP_SYS_CHROOT),
+            19 => Some(Capability::CAP_SYS_PTRACE),
+            20 => Some(Capability::CAP_SYS_PACCT),
+            21 => Some(Capability::CAP_SYS_ADMIN),
+            22 => Some(Capability::CAP_SYS_BOOT),
+            23 => Some(Capability::CAP_SYS_NICE),
+            24 => Some(Capability::CAP_SYS_RESOURCE),
+            25 => Some(Capability::CAP_SYS_TIME),
+            26 => Some(Capability::CAP_SYS_TTY_CONFIG),
+            27 => Some(Capability::CAP_MKNOD),
+            28 => Some(Capability::CAP_LEASE),
+            29 => Some(Capability::CAP_AUDIT_WRITE),
+            30 => Some(Capability::CAP_AUDIT_CONTROL),
+            31 => Some(Capability::CAP_SETFCAP),
+            32 => Some(Capability::CAP_MAC_OVERRIDE),
+            33 => Some(Capability::CAP_MAC_ADMIN),
+            34 => Some(Capability::CAP_SYSLOG),
+            35 => Some(Capability::CAP_WAKE_ALARM),
+            36 => Some(Capability::CAP_BLOCK_SUSPEND),
+            37 => Some(Capability::CAP_AUDIT_READ),
+            38 => Some(Capability::CAP_PERFMON),
+            39 => Some(Capability::CAP_BPF),
+            40 => Some(Capability::CAP_CHECKPOINT_RESTORE),
             _ => None,
         }
     }
 
-    /// Set effective capabilities for a process (requires CAP_SETPCAP)
+    /// Set effective capabilities for the current process (requires CAP_SETPCAP).
+    ///
+    /// Linux `capset(2)` only modifies the calling thread; cross-PID requests
+    /// fail closed rather than silently mutating the current process.
     pub fn set_process_capabilities(&self, pid: u32, caps: &[Capability]) -> SecurityResult<()> {
+        let current_pid = std::process::id();
+        if pid != current_pid {
+            return Err(SecurityError::CapabilityError(format!(
+                "cannot modify capabilities of external PID {pid} from PID {current_pid}"
+            )));
+        }
+
         let mut cap_set = CapsHashSet::new();
         for cap in caps {
             cap_set.insert(*cap);
@@ -136,8 +148,17 @@ impl CapabilityManager {
         Ok(())
     }
 
-    /// Drop capabilities from a process
+    /// Drop capabilities from the current process.
+    ///
+    /// Cross-PID requests fail closed instead of mutating the current process.
     pub fn drop_capabilities(&self, pid: u32, caps: &[Capability]) -> SecurityResult<()> {
+        let current_pid = std::process::id();
+        if pid != current_pid {
+            return Err(SecurityError::CapabilityError(format!(
+                "cannot drop capabilities of external PID {pid} from PID {current_pid}"
+            )));
+        }
+
         let mut current = self.get_process_caps(pid)?;
         for cap in caps {
             current.remove(cap);
@@ -201,12 +222,12 @@ impl CapabilityManager {
 
     /// Get capabilities for an app
     pub async fn get_app_capabilities(&self, app_id: &str) -> SecurityResult<Vec<String>> {
-        // In a real implementation, this would query the app's capabilities
-        // For now, return a default set
-        Ok(vec![
-            "CAP_NET_BIND_SERVICE".to_string(),
-            "CAP_SYS_RESOURCE".to_string(),
-        ])
+        // Capabilities are process-scoped (pid-keyed) in this manager;
+        // there is no app-scoped registry, so fail closed: no
+        // capabilities are inferred for an unknown app instead of
+        // returning a default set that every app would inherit.
+        let _ = app_id;
+        Ok(Vec::new())
     }
 }
 
@@ -215,5 +236,18 @@ impl Default for CapabilityManager {
         Self::new().unwrap_or_else(|_| Self {
             process_caps: std::sync::RwLock::new(std::collections::HashMap::new()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cross_pid_capability_mutations_fail_closed() {
+        let manager = CapabilityManager::default();
+        let other_pid = std::process::id().wrapping_add(1);
+        assert!(manager.set_process_capabilities(other_pid, &[]).is_err());
+        assert!(manager.drop_capabilities(other_pid, &[]).is_err());
     }
 }

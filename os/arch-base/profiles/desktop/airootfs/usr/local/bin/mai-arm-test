@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Read-only ARM32/ARM64 Native Bridge & stability validation CLI for MAI.
+# Default mode only inspects Native Bridge status and stability preconditions.
+# Never clears app data or resets Waydroid.
+set -euo pipefail
+
+TIMEOUT_SECS=30
+JSON_OUT=""
+WAYDROID_DIR="/var/lib/waydroid"
+TRANSPORT="auto"
+SOAK_SECONDS=""
+ALLOW_CONTAINER_RESTART=0
+LIVE_MODE=0
+TEXT_OUT=""
+PACKAGE_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --timeout)
+      TIMEOUT_SECS="${2:?--timeout requires seconds}"
+      if ! [[ "$TIMEOUT_SECS" =~ ^[0-9]+$ ]] || [[ "$TIMEOUT_SECS" -le 0 ]]; then
+        echo "Invalid --timeout value: $TIMEOUT_SECS (expected positive integer seconds)" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    --json-out)
+      JSON_OUT="${2:?--json-out requires path}"
+      shift 2
+      ;;
+    --waydroid-dir)
+      WAYDROID_DIR="${2:?--waydroid-dir requires path}"
+      shift 2
+      ;;
+    --transport)
+      TRANSPORT="${2:?--transport requires auto|adb|waydroid-shell}"
+      case "$TRANSPORT" in
+        auto|adb|waydroid-shell) ;;
+        *)
+          echo "Invalid --transport value: $TRANSPORT (expected auto, adb, or waydroid-shell)" >&2
+          exit 2
+          ;;
+      esac
+      shift 2
+      ;;
+    --soak-seconds)
+      SOAK_SECONDS="${2:?--soak-seconds requires seconds}"
+      if ! [[ "$SOAK_SECONDS" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        echo "Invalid --soak-seconds value: $SOAK_SECONDS (expected non-negative number)" >&2
+        exit 2
+      fi
+      shift 2
+      ;;
+    --arm32-package|--arm32-component|--arm64-package|--arm64-component)
+      LIVE_MODE=1
+      PACKAGE_ARGS+=("$1" "${2:?option requires value}")
+      shift 2
+      ;;
+    --allow-container-restart)
+      ALLOW_CONTAINER_RESTART=1
+      shift
+      ;;
+    --text-out)
+      TEXT_OUT="${2:?--text-out requires path}"
+      shift 2
+      ;;
+    --help|-h)
+      echo "Usage: mai-arm-test [--timeout SECS] [--transport auto|adb|waydroid-shell] [--soak-seconds SECS] [--waydroid-dir DIR] [--json-out PATH] [--text-out PATH] [--arm32-package PKG] [--arm32-component COMP] [--arm64-package PKG] [--arm64-component COMP] [--allow-container-restart]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+RUNNER_ARGS=("--transport" "$TRANSPORT")
+if [[ "$LIVE_MODE" -eq 0 ]]; then
+  RUNNER_ARGS+=("--preconditions-only")
+else
+  RUNNER_ARGS+=("${PACKAGE_ARGS[@]}")
+fi
+if [[ -n "$SOAK_SECONDS" ]]; then
+  RUNNER_ARGS+=("--soak-seconds" "$SOAK_SECONDS")
+fi
+if [[ "$ALLOW_CONTAINER_RESTART" -eq 1 ]]; then
+  RUNNER_ARGS+=("--allow-container-restart")
+fi
+if [[ -n "$TEXT_OUT" ]]; then
+  RUNNER_ARGS+=("--text-out" "$TEXT_OUT")
+fi
+
+SOAK_INT=0
+if [[ -n "$SOAK_SECONDS" ]]; then
+  SOAK_INT="${SOAK_SECONDS%%.*}"
+  SOAK_INT="${SOAK_INT:-0}"
+fi
+if [[ "$LIVE_MODE" -eq 1 ]]; then
+  OUTER_TIMEOUT=$(( TIMEOUT_SECS * 10 + SOAK_INT * 2 + 60 ))
+else
+  OUTER_TIMEOUT=$(( TIMEOUT_SECS * 3 ))
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BRIDGE_BIN="${SCRIPT_DIR}/mark-arm-bridge"
+RUNNER_PY="${MAI_STABILITY_RUNNER:-/usr/share/marklinux/testing/mai_stability_runner.py}"
+
+BRIDGE_JSON="{}"
+if [[ -f "$BRIDGE_BIN" ]]; then
+  BRIDGE_JSON="$(timeout "$TIMEOUT_SECS" python3 -B "$BRIDGE_BIN" status --waydroid-dir "$WAYDROID_DIR" --json || true)"
+fi
+
+RUNNER_JSON=""
+RUNNER_RC=0
+if [[ -f "$RUNNER_PY" ]]; then
+  RUNNER_JSON="$(timeout "$OUTER_TIMEOUT" python3 -B "$RUNNER_PY" "${RUNNER_ARGS[@]}" --timeout "$TIMEOUT_SECS")" || RUNNER_RC=$?
+else
+  RUNNER_RC=3
+  RUNNER_JSON='{"overall_status":"INFRASTRUCTURE_FAILURE","error":"mai_stability_runner.py not installed"}'
+fi
+
+OUT="$(python3 -B -c '
+import json, sys
+def safe_load(raw):
+    text = raw.strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return {"raw_error": text[:1000]}
+b = safe_load(sys.argv[1])
+r = safe_load(sys.argv[2])
+print(json.dumps({"schema_version": 1, "read_only": sys.argv[3] == "0", "native_bridge": b, "stability": r}, indent=2))
+' "$BRIDGE_JSON" "$RUNNER_JSON" "$LIVE_MODE")"
+
+if [[ -n "$JSON_OUT" ]]; then
+  mkdir -p "$(dirname "$JSON_OUT")"
+  printf '%s\n' "$OUT" >"$JSON_OUT"
+fi
+printf '%s\n' "$OUT"
+exit "$RUNNER_RC"

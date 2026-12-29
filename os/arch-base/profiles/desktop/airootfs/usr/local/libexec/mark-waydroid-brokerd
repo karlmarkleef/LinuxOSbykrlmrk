@@ -1,0 +1,1518 @@
+#!/usr/bin/python3
+"""Least-privilege root broker for Waydroid runtime queries and control.
+
+Listens on a Unix domain stream socket (default /run/mark-waydroid-broker/broker.sock),
+authenticates every peer via Linux kernel SO_PEERCRED, and executes strictly
+allowlisted, fixed-argv Waydroid/LXC/cgroup/binder operations with zero shell
+invocation and zero arbitrary argument passthrough.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import pwd
+import re
+import select
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+
+DEFAULT_SOCKET_PATH = "/run/mark-waydroid-broker/broker.sock"
+DEFAULT_CGROUP_DIR = "/sys/fs/cgroup/system.slice/waydroid-container.service"
+DEFAULT_DEV_DIR = "/dev"
+DEFAULT_MOUNTINFO_PATH = "/proc/self/mountinfo"
+DEFAULT_LXC_PATH = "/var/lib/waydroid/lxc"
+DEFAULT_LXC_ATTACH_BIN = "/usr/bin/lxc-attach"
+DEFAULT_LXC_UNFREEZE_BIN = "/usr/bin/lxc-unfreeze"
+ANDROID_NATIVE_PATH = (
+    "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:"
+    "/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin"
+)
+
+MAX_REQUEST_BYTES = 4096
+SOCKET_TIMEOUT_SECS = 10.0
+COMMAND_TIMEOUT_SECS = 60.0
+AM_START_TIMEOUT_SECS = 60.0
+MAX_CONCURRENT_CONNS = 16
+MAX_SYSFS_READ_BYTES = 8192
+
+SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+UCRED_STRUCT = struct.Struct("iII")
+
+PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
+ACTIVITY_RE = re.compile(r"^(?:\.?[A-Za-z_][A-Za-z0-9_$]*)(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$")
+TASK_ANY_HEADER_RE = re.compile(r"\bTask\{[^}]*#(\d+)\b")
+TASK_A13_HEADER_RE = re.compile(r"Task\{[^}]*#(\d+)\s+[^}]*\bA=\d+:([A-Za-z][A-Za-z0-9_.]*)")
+TASK_BOUNDS_RE = re.compile(
+    r"(?:^|[\s,{;])(?:mBounds|bounds)=Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*-\s*(-?\d+)\s*,\s*(-?\d+)\s*\)"
+)
+TOP_ACTIVITY_RE = re.compile(r"\btopActivity=ComponentInfo\{([A-Za-z][A-Za-z0-9_.]*)/([^\s},]+)\}")
+REAL_ACTIVITY_RE = re.compile(r"\brealActivity=([A-Za-z][A-Za-z0-9_.]*)/([^\s},]+)")
+TASK_VISIBLE_TRUE_RE = re.compile(r"\b(?:isVisible|visible)=true\b")
+LEGACY_TASK_RE = re.compile(
+    r"taskId=(\d+):\s+([A-Za-z][A-Za-z0-9_.]*)/([^\s]+).*?"
+    r"(?:mBounds|bounds)=Rect\(\s*(-?\d+)\s*,\s*(-?\d+)\s*-\s*(-?\d+)\s*,\s*(-?\d+)\s*\)"
+)
+TASK_SECTION_BREAK_RE = re.compile(
+    r"^(?:ACTIVITY MANAGER|Display #\d+|Recent tasks:|Resumed activities|Last reported|Running activities|mFocusedApp|mResumedActivity)"
+)
+HEX_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+COLON_SHA256_RE = re.compile(r"\b([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31})\b")
+ACTIVE_SIGNATURES_RE = re.compile(
+    r"(?<!past\s)\bsignatures\s*[:=]\s*\[([^\]]*)\]",
+    re.IGNORECASE | re.DOTALL,
+)
+VERSION_CODE_RE = re.compile(r"\bversionCode=(\d+)\b")
+
+# Must stay strictly synchronized with BROKER_GET_PROP_ALLOWLIST in
+# android/mai-waydroid-adapter/src/broker.rs.
+ALLOWED_PROPS = frozenset(
+    {
+        "sys.boot_completed",
+        "dev.bootcomplete",
+        "ro.build.version.sdk",
+        "ro.build.version.release",
+        "ro.product.cpu.abi",
+        "ro.product.cpu.abilist",
+        "ro.product.cpu.abilist32",
+        "ro.product.cpu.abilist64",
+        "ro.system.product.cpu.abilist",
+        "ro.system.product.cpu.abilist32",
+        "ro.system.product.cpu.abilist64",
+        "ro.vendor.product.cpu.abilist",
+        "ro.vendor.product.cpu.abilist32",
+        "ro.vendor.product.cpu.abilist64",
+        "ro.odm.product.cpu.abilist",
+        "ro.odm.product.cpu.abilist32",
+        "ro.odm.product.cpu.abilist64",
+        "ro.dalvik.vm.native.bridge",
+        "ro.ndk_translation.version",
+        "ro.berberis.flags",
+        "ro.enable.native.bridge.exec",
+        "ro.enable.native.bridge.exec64",
+        "ro.vendor.enable.native.bridge.exec",
+        "ro.vendor.enable.native.bridge.exec64",
+        "ro.dalvik.vm.isa.arm",
+        "ro.dalvik.vm.isa.arm64",
+        "persist.sys.nativebridge",
+        "ndk_translation.mode",
+        "ro.product.model",
+        "ro.product.device",
+        "ro.hardware.gralloc",
+        "ro.hardware.egl",
+        "ro.hardware.vulkan",
+        "gralloc.gbm.device",
+        "init.svc.surfaceflinger",
+        "init.svc.zygote",
+        "init.svc.bootanim",
+        "persist.waydroid.multi_windows",
+        "persist.waydroid.width",
+        "persist.waydroid.height",
+        "persist.waydroid.cursor_on_subsurface",
+        "persist.waydroid.uevent",
+        "persist.waydroid.suspend",
+        "persist.waydroid.fake_touch",
+        "persist.waydroid.fake_wifi",
+        "persist.waydroid.height_padding",
+        "persist.waydroid.width_padding",
+    }
+)
+
+ALLOWED_OPS = frozenset(
+    {
+        "pm_list_packages",
+        "pm_list_launcher_activities",
+        "pm_package_signer",
+        "probe_runtime",
+        "get_prop",
+        "am_start",
+        "pidof",
+        "force_stop",
+        "cgroup_stats",
+        "binder_stats",
+        "wm_size_get",
+        "wm_size_set",
+        "wm_size_reset",
+        "wm_density_get",
+        "wm_density_set",
+        "wm_density_reset",
+        "multi_window_status",
+        "multi_window_enable",
+        "task_list",
+        "task_resize",
+        "task_focus",
+    }
+)
+
+
+class PayloadTooLargeError(Exception):
+    """Raised when a client request exceeds MAX_REQUEST_BYTES."""
+
+
+class BrokerConfig:
+    """Immutable runtime configuration for mark-waydroid-brokerd."""
+
+    def __init__(
+        self,
+        socket_spec: str,
+        waydroid_bin: str,
+        lxc_info_bin: str,
+        cgroup_dir: pathlib.Path,
+        dev_dir: pathlib.Path,
+        mountinfo_path: pathlib.Path,
+        allow_uids: frozenset[int],
+        lxc_path: pathlib.Path = pathlib.Path(DEFAULT_LXC_PATH),
+        lxc_attach_bin: str = DEFAULT_LXC_ATTACH_BIN,
+        lxc_unfreeze_bin: str = DEFAULT_LXC_UNFREEZE_BIN,
+    ) -> None:
+        self.socket_spec = socket_spec
+        self.socket_path = None if socket_spec.startswith("@") else pathlib.Path(socket_spec)
+        self.waydroid_bin = waydroid_bin
+        self.lxc_info_bin = lxc_info_bin
+        self.lxc_attach_bin = lxc_attach_bin
+        self.lxc_unfreeze_bin = lxc_unfreeze_bin
+        self.lxc_path = lxc_path
+        self.cgroup_dir = cgroup_dir
+        self.dev_dir = dev_dir
+        self.mountinfo_path = mountinfo_path
+        self.allow_uids = allow_uids
+
+
+def error_response(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "ok": False,
+        "code": code,
+        "error_code": code,
+        "error": message,
+    }
+    payload.update(extra)
+    return payload
+
+
+def is_uid_authorized(uid: int, allow_uids: frozenset[int] = frozenset()) -> bool:
+    """Authorize root (UID 0), explicit test allowlist UIDs, or real desktop users (>=1000, !=65534)."""
+    if uid == 0:
+        return True
+    if uid in allow_uids:
+        return True
+    if uid < 1000 or uid >= 65534:
+        return False
+    try:
+        pw = pwd.getpwuid(uid)
+    except KeyError:
+        return False
+    if pw.pw_name == "nobody":
+        return False
+    return True
+
+
+def validate_package(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > 255:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    if PACKAGE_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def validate_activity(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    if not value or len(value) > 255:
+        return None
+    if "/" in value or ".." in value:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return None
+    if ACTIVITY_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def run_fixed_argv(
+    argv: list[str], timeout: float = COMMAND_TIMEOUT_SECS
+) -> tuple[int, str, str, str | None]:
+    """Execute a fixed argument vector with shell=False and bounded timeout."""
+    try:
+        proc = subprocess.run(
+            argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr, None
+    except FileNotFoundError:
+        return 127, "", "", f"Executable not found: {argv[0]}"
+    except subprocess.TimeoutExpired:
+        return 124, "", "", f"Command timed out after {timeout:.0f}s"
+    except OSError as exc:
+        return 126, "", "", f"Failed to execute {argv[0]}: {exc}"
+
+
+def read_bounded_no_follow(path: pathlib.Path, max_bytes: int = MAX_SYSFS_READ_BYTES) -> str | None:
+    """Safely read a small regular/pseudo file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = max_bytes
+        while remaining > 0:
+            chunk = os.read(fd, min(4096, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def parse_optional_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text or text == "max":
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
+def _hash_hex_cert_or_digest(hex_token: str) -> str | None:
+    cleaned = hex_token.strip()
+    if HEX_SHA256_RE.fullmatch(cleaned):
+        return cleaned.lower()
+    if len(cleaned) > 64 and len(cleaned) % 2 == 0 and re.fullmatch(r"[0-9a-fA-F]+", cleaned):
+        try:
+            der_bytes = bytes.fromhex(cleaned)
+        except ValueError:
+            return None
+        return hashlib.sha256(der_bytes).hexdigest()
+    return None
+
+
+def parse_dumpsys_package_signer(output: str) -> tuple[str | None, int | None]:
+    """Extract active signer SHA-256 and versionCode from Android dumpsys package output."""
+    version_code: int | None = None
+    vc_match = VERSION_CODE_RE.search(output)
+    if vc_match:
+        try:
+            version_code = int(vc_match.group(1))
+        except ValueError:
+            version_code = None
+
+    signer_sha256: str | None = None
+
+    # 1. Inspect active signatures:[...] / signatures=[...] blocks (excluding past signatures).
+    for sig_block_match in ACTIVE_SIGNATURES_RE.finditer(output):
+        block = sig_block_match.group(1)
+        for colon_match in COLON_SHA256_RE.finditer(block):
+            signer_sha256 = colon_match.group(1).replace(":", "").lower()
+            break
+        if signer_sha256:
+            break
+        for hex_match in re.finditer(r"\b([0-9a-fA-F]{64,})\b", block):
+            parsed = _hash_hex_cert_or_digest(hex_match.group(1))
+            if parsed:
+                signer_sha256 = parsed
+                break
+        if signer_sha256:
+            break
+
+    # 2. Fallback: SigningDetails / explicit SHA-256 / DER cert line outside past-signatures.
+    if signer_sha256 is None:
+        in_past_section = False
+        for line in output.splitlines():
+            lower = line.lower()
+            if "past signatures" in lower or "pastsigningcertificates" in lower:
+                in_past_section = True
+                continue
+            if in_past_section and line and not line[0].isspace():
+                in_past_section = False
+            if in_past_section:
+                continue
+            if any(tok in lower for tok in ("signingdetails", "sha-256", "sha256", "signer", "cert")):
+                colon_match = COLON_SHA256_RE.search(line)
+                if colon_match:
+                    signer_sha256 = colon_match.group(1).replace(":", "").lower()
+                    break
+                for hex_match in re.finditer(r"\b([0-9a-fA-F]{64,})\b", line):
+                    parsed = _hash_hex_cert_or_digest(hex_match.group(1))
+                    if parsed:
+                        signer_sha256 = parsed
+                        break
+                if signer_sha256:
+                    break
+
+    return signer_sha256, version_code
+
+
+def _is_char_device(path: pathlib.Path) -> bool:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISCHR(st.st_mode)
+
+
+def _parse_lxc_state_pid(output: str) -> tuple[str | None, int | None]:
+    state_match = re.search(r"(?m)^State:\s+([A-Z]+)\s*$", output)
+    state = state_match.group(1) if state_match else None
+    pid_match = re.search(r"(?m)^PID:\s+(\d+)\s*$", output)
+    pid = int(pid_match.group(1)) if pid_match else None
+    return state, pid
+
+
+def _parse_lxc_info(output: str) -> tuple[bool, int | None]:
+    state, pid = _parse_lxc_state_pid(output)
+    return state == "RUNNING", pid
+
+
+def _ensure_container_running(cfg: BrokerConfig) -> tuple[bool, int | None]:
+    """Check LXC container state and unfreeze it if Waydroid auto-froze it while idle.
+
+    Matches upstream `waydroid shell` (`tools/helpers/lxc.py:454-456`), which
+    calls `lxc-unfreeze` before attaching to a `FROZEN` container so native
+    `lxc-attach` probes never block in a frozen cgroup.
+    """
+    rc, out, _, run_err = run_fixed_argv(
+        [cfg.lxc_info_bin, "-P", str(cfg.lxc_path), "-n", "waydroid", "-s", "-p"],
+        timeout=5.0,
+    )
+    if run_err is not None or rc != 0:
+        return False, None
+    state, pid = _parse_lxc_state_pid(out)
+    if state == "FROZEN":
+        run_fixed_argv(
+            [cfg.lxc_unfreeze_bin, "-P", str(cfg.lxc_path), "-n", "waydroid"],
+            timeout=5.0,
+        )
+        rc2, out2, _, run_err2 = run_fixed_argv(
+            [cfg.lxc_info_bin, "-P", str(cfg.lxc_path), "-n", "waydroid", "-s", "-p"],
+            timeout=5.0,
+        )
+        if run_err2 is None and rc2 == 0:
+            state, pid = _parse_lxc_state_pid(out2)
+    return state == "RUNNING", pid
+
+
+def _parse_pidof(output: str) -> list[int]:
+    pids: list[int] = []
+    for tok in output.split():
+        if tok.isdigit():
+            val = int(tok)
+            if val > 0:
+                pids.append(val)
+    return pids
+
+
+def _update_task_fields_from_line(
+    task: dict[str, Any], tid: int, line: str, has_top_activity: set[int]
+) -> None:
+    if task["bounds"] is None:
+        bounds_m = TASK_BOUNDS_RE.search(line)
+        if bounds_m:
+            task["bounds"] = {
+                "left": int(bounds_m.group(1)),
+                "top": int(bounds_m.group(2)),
+                "right": int(bounds_m.group(3)),
+                "bottom": int(bounds_m.group(4)),
+            }
+
+    top_m = TOP_ACTIVITY_RE.search(line)
+    if top_m:
+        comp_pkg, comp_act = top_m.group(1), top_m.group(2)
+        task["activity"] = comp_act
+        has_top_activity.add(tid)
+        if validate_package(task.get("package")) is None and validate_package(comp_pkg) is not None:
+            task["package"] = comp_pkg
+    elif tid not in has_top_activity:
+        real_m = REAL_ACTIVITY_RE.search(line)
+        if real_m:
+            comp_pkg, comp_act = real_m.group(1), real_m.group(2)
+            task["activity"] = comp_act
+            if validate_package(task.get("package")) is None and validate_package(comp_pkg) is not None:
+                task["package"] = comp_pkg
+
+    if TASK_VISIBLE_TRUE_RE.search(line):
+        task["visible"] = True
+
+
+def parse_dumpsys_activity_tasks(output: str) -> list[dict[str, Any]]:
+    """Parse Android 13 multi-line `dumpsys activity activities` task blocks (plus legacy single-line fallback)."""
+    tasks_by_id: dict[int, dict[str, Any]] = {}
+    has_top_activity: set[int] = set()
+    current_tid: int | None = None
+
+    for line in output.splitlines():
+        m_a13 = TASK_A13_HEADER_RE.search(line)
+        if m_a13:
+            tid = int(m_a13.group(1))
+            pkg = m_a13.group(2)
+            if tid not in tasks_by_id:
+                tasks_by_id[tid] = {
+                    "task_id": tid,
+                    "package": pkg,
+                    "activity": None,
+                    "bounds": None,
+                    "visible": False,
+                }
+            current_tid = tid
+            _update_task_fields_from_line(tasks_by_id[tid], tid, line, has_top_activity)
+            continue
+
+        if TASK_ANY_HEADER_RE.search(line):
+            # Non-matching Task{...} header (e.g., root/container task) ends previous block.
+            current_tid = None
+            continue
+
+        m_leg = LEGACY_TASK_RE.search(line)
+        if m_leg:
+            current_tid = None
+            tid = int(m_leg.group(1))
+            if tid not in tasks_by_id:
+                tasks_by_id[tid] = {
+                    "task_id": tid,
+                    "package": m_leg.group(2),
+                    "activity": m_leg.group(3),
+                    "bounds": {
+                        "left": int(m_leg.group(4)),
+                        "top": int(m_leg.group(5)),
+                        "right": int(m_leg.group(6)),
+                        "bottom": int(m_leg.group(7)),
+                    },
+                    "visible": bool(TASK_VISIBLE_TRUE_RE.search(line)),
+                }
+            continue
+
+        if TASK_SECTION_BREAK_RE.match(line.strip()):
+            current_tid = None
+            continue
+
+        if current_tid is not None:
+            _update_task_fields_from_line(tasks_by_id[current_tid], current_tid, line, has_top_activity)
+
+    return list(tasks_by_id.values())
+
+
+def _count_binderfs_mounts(mountinfo_path: pathlib.Path) -> int:
+    text = read_bounded_no_follow(mountinfo_path, max_bytes=262144)
+    if text is None:
+        # /proc/self/mountinfo is a regular procfs file; fallback open if fstat reports non-regular.
+        try:
+            text = mountinfo_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return 0
+    count = 0
+    for line in text.splitlines():
+        if " - " not in line:
+            continue
+        left, right = line.split(" - ", 1)
+        left_fields = left.split()
+        right_fields = right.split()
+        if len(left_fields) < 5 or not right_fields:
+            continue
+        mount_point = left_fields[4]
+        fstype = right_fields[0]
+        if mount_point == "/dev/binderfs" and fstype == "binder":
+            count += 1
+    return count
+
+
+def _use_direct_lxc_attach(cfg: BrokerConfig) -> bool:
+    return (
+        cfg.waydroid_bin == "/usr/bin/waydroid"
+        and bool(cfg.lxc_attach_bin)
+        and os.path.isfile(cfg.lxc_attach_bin)
+        and os.access(cfg.lxc_attach_bin, os.X_OK)
+    )
+
+
+def _container_native_argv(cfg: BrokerConfig, cmd: list[str]) -> list[str]:
+    """Build direct fixed-argv lxc-attach for native Android C++ probes when running
+    against production /usr/bin/waydroid (avoids spawning Python waydroid + double
+    lxc-attach on every probe), falling back to `waydroid shell --` for custom/mock
+    CLI binaries or when lxc-attach is unavailable.
+    """
+    if _use_direct_lxc_attach(cfg):
+        return [
+            cfg.lxc_attach_bin,
+            "-P",
+            str(cfg.lxc_path),
+            "-n",
+            "waydroid",
+            "--clear-env",
+            "--set-var",
+            f"PATH={ANDROID_NATIVE_PATH}",
+            "--set-var",
+            "ANDROID_ROOT=/system",
+            "--set-var",
+            "ANDROID_DATA=/data",
+            "--",
+            *cmd,
+        ]
+    return [cfg.waydroid_bin, "shell", "--", *cmd]
+
+
+def _run_native_container_cmd(
+    cfg: BrokerConfig, cmd: list[str], timeout: float = 10.0, ensure_unfrozen: bool = True
+) -> tuple[int, str, str, str | None]:
+    if ensure_unfrozen and _use_direct_lxc_attach(cfg):
+        running, _ = _ensure_container_running(cfg)
+        if not running:
+            return 1, "", "", "Waydroid container is not running"
+    return run_fixed_argv(_container_native_argv(cfg, cmd), timeout=timeout)
+
+
+def dispatch_request(req: dict[str, Any], cfg: BrokerConfig) -> dict[str, Any]:
+    op = req.get("op")
+    if not isinstance(op, str) or op not in ALLOWED_OPS:
+        return error_response("ERR_UNSUPPORTED_OP", f"Unsupported broker operation: {op!r}")
+
+    if op == "wm_size_get":
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["wm", "size"], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"wm size exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "stdout": out, "exit_code": rc}
+
+    if op == "wm_size_set":
+        raw_w = req.get("width")
+        raw_h = req.get("height")
+        if (
+            isinstance(raw_w, bool)
+            or isinstance(raw_h, bool)
+            or not isinstance(raw_w, int)
+            or not isinstance(raw_h, int)
+        ):
+            return error_response(
+                "ERR_INVALID_ARG", "width and height must be positive integers"
+            )
+        if raw_w < 320 or raw_w > 7680 or raw_h < 320 or raw_h > 4320:
+            return error_response(
+                "ERR_INVALID_ARG",
+                f"Display size {raw_w}x{raw_h} out of safe bounds (320..7680 x 320..4320)",
+            )
+        aligned_w = raw_w & ~1
+        aligned_h = raw_h & ~1
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["wm", "size", f"{aligned_w}x{aligned_h}"], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"wm size set exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {
+            "ok": True,
+            "width": aligned_w,
+            "height": aligned_h,
+            "stdout": out,
+            "exit_code": rc,
+        }
+
+    if op == "wm_size_reset":
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["wm", "size", "reset"], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"wm size reset exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "stdout": out, "exit_code": rc}
+
+    if op == "wm_density_get":
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["wm", "density"], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"wm density exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "stdout": out, "exit_code": rc}
+
+    if op == "wm_density_set":
+        raw_dpi = req.get("density")
+        if isinstance(raw_dpi, bool) or not isinstance(raw_dpi, int):
+            return error_response("ERR_INVALID_ARG", "density must be an integer")
+        if raw_dpi < 120 or raw_dpi > 640:
+            return error_response(
+                "ERR_INVALID_ARG",
+                f"Display density {raw_dpi} out of safe bounds (120..640)",
+            )
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["wm", "density", str(raw_dpi)], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"wm density set exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "density": raw_dpi, "stdout": out, "exit_code": rc}
+
+    if op == "wm_density_reset":
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["wm", "density", "reset"], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"wm density reset exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "stdout": out, "exit_code": rc}
+
+    if op == "pm_list_packages":
+        cmd = [
+            "pm",
+            "list",
+            "packages",
+            "--user",
+            "0",
+            "--show-versioncode",
+        ]
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, cmd, timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"waydroid shell exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "stdout": out, "exit_code": rc}
+
+    if op == "pm_list_launcher_activities":
+        cmd = [
+            "pm",
+            "query-activities",
+            "--components",
+            "--user",
+            "0",
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+        ]
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, cmd, timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"waydroid shell exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+        return {"ok": True, "stdout": out, "exit_code": rc}
+
+    if op == "pm_package_signer":
+        pkg = validate_package(req.get("package"))
+        if pkg is None:
+            return error_response("ERR_INVALID_ARG", "Invalid Android package name")
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg, ["dumpsys", "package", pkg], timeout=COMMAND_TIMEOUT_SECS
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"dumpsys package exited with status {rc}",
+                package=pkg,
+                exit_code=rc,
+            )
+        signer_sha256, version_code = parse_dumpsys_package_signer(out)
+        return {
+            "ok": True,
+            "package": pkg,
+            "signer_sha256": signer_sha256,
+            "version_code": version_code,
+        }
+
+    if op == "probe_runtime":
+        binder_ready = (
+            _is_char_device(cfg.dev_dir / "anbox-binder")
+            or _is_char_device(cfg.dev_dir / "binderfs/anbox-binder")
+            or _is_char_device(cfg.dev_dir / "binderfs/binder-control")
+        )
+        binder_logs_available = (cfg.dev_dir / "binderfs/binder_logs/stats").is_file()
+
+        container_running, container_pid = _ensure_container_running(cfg)
+
+        android_booted = False
+        surfaceflinger_ready = False
+        package_manager_ready = False
+
+        if container_running:
+            b_rc, b_out, _, b_err = _run_native_container_cmd(
+                cfg, ["/system/bin/getprop", "sys.boot_completed"], timeout=10.0, ensure_unfrozen=False
+            )
+            android_booted = b_err is None and b_rc == 0 and b_out.strip() == "1"
+
+            sf_rc, sf_out, _, sf_err = _run_native_container_cmd(
+                cfg, ["/system/bin/service", "check", "SurfaceFlinger"], timeout=10.0, ensure_unfrozen=False
+            )
+            sf_low = sf_out.lower()
+            surfaceflinger_ready = (
+                sf_err is None and sf_rc == 0 and "found" in sf_low and "not found" not in sf_low
+            )
+
+            pm_rc, pm_out, _, pm_err = _run_native_container_cmd(
+                cfg, ["/system/bin/service", "check", "package"], timeout=10.0, ensure_unfrozen=False
+            )
+            pm_low = pm_out.lower()
+            package_manager_ready = (
+                pm_err is None and pm_rc == 0 and "found" in pm_low and "not found" not in pm_low
+            )
+
+        return {
+            "ok": True,
+            "binder_ready": binder_ready,
+            "binder_logs_available": binder_logs_available,
+            "container_running": container_running,
+            "container_pid": container_pid,
+            "android_booted": android_booted,
+            "surfaceflinger_ready": surfaceflinger_ready,
+            "package_manager_ready": package_manager_ready,
+        }
+
+    if op == "get_prop":
+        key = req.get("key")
+        if not isinstance(key, str) or not key or len(key) > 128:
+            return error_response("ERR_INVALID_ARG", "Invalid Android property key")
+        if key not in ALLOWED_PROPS:
+            return error_response("ERR_FORBIDDEN", f"Property key is not allowlisted: {key}")
+        rc, out, err, run_err = _run_native_container_cmd(cfg, ["/system/bin/getprop", key], timeout=10.0)
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"getprop exited with status {rc}",
+                key=key,
+                exit_code=rc,
+            )
+        return {"ok": True, "key": key, "value": out.strip()}
+
+    if op == "am_start":
+        pkg = validate_package(req.get("package"))
+        if pkg is None:
+            return error_response("ERR_INVALID_ARG", "Invalid Android package name")
+        raw_activity = req.get("activity")
+        activity: str | None = None
+        if raw_activity is not None:
+            activity = validate_activity(raw_activity)
+            if activity is None:
+                return error_response("ERR_INVALID_ARG", "Invalid Android activity component")
+
+        if activity is not None:
+            rc, out, err, run_err = _run_native_container_cmd(
+                cfg,
+                [
+                    "/system/bin/am",
+                    "start",
+                    "-W",
+                    "--user",
+                    "0",
+                    "-n",
+                    f"{pkg}/{activity}",
+                ],
+                timeout=AM_START_TIMEOUT_SECS,
+            )
+        else:
+            rc, out, err, run_err = _run_native_container_cmd(
+                cfg,
+                [
+                    "/system/bin/monkey",
+                    "-p",
+                    pkg,
+                    "-c",
+                    "android.intent.category.LAUNCHER",
+                    "1",
+                ],
+                timeout=AM_START_TIMEOUT_SECS,
+            )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"am_start exited with status {rc}",
+                stdout=out,
+                exit_code=rc,
+            )
+
+        out_lower = out.lower()
+        launch_failed = (
+            "error:" in out_lower
+            or "error type" in out_lower
+            or "does not exist" in out_lower
+            or "no activities found to run" in out_lower
+            or "waydroid session is stopped" in out_lower
+        )
+
+        confirmed_pid: int | None = None
+        if not launch_failed:
+            for attempt in range(4):
+                p_rc, p_out, _, p_err = _run_native_container_cmd(
+                    cfg, ["/system/bin/pidof", pkg], timeout=5.0
+                )
+                if p_err is None and p_rc == 0:
+                    pids = _parse_pidof(p_out)
+                    if pids:
+                        confirmed_pid = pids[0]
+                        break
+                if attempt < 3:
+                    time.sleep(0.25)
+
+        return {
+            "ok": True,
+            "launched": not launch_failed,
+            "pid": confirmed_pid,
+            "stdout": out,
+        }
+
+    if op == "pidof":
+        pkg = validate_package(req.get("package"))
+        if pkg is None:
+            return error_response("ERR_INVALID_ARG", "Invalid Android package name")
+        rc, out, err, run_err = _run_native_container_cmd(cfg, ["/system/bin/pidof", pkg], timeout=10.0)
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc == 0:
+            return {"ok": True, "package": pkg, "pids": _parse_pidof(out)}
+        if rc == 1 and not err.strip():
+            return {"ok": True, "package": pkg, "pids": []}
+        return error_response(
+            "ERR_COMMAND_FAILED",
+            err.strip() or out.strip() or f"pidof exited with status {rc}",
+            package=pkg,
+            exit_code=rc,
+        )
+
+    if op == "force_stop":
+        pkg = validate_package(req.get("package"))
+        if pkg is None:
+            return error_response("ERR_INVALID_ARG", "Invalid Android package name")
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/am", "force-stop", "--user", "0", pkg],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"am force-stop exited with status {rc}",
+                package=pkg,
+                exit_code=rc,
+            )
+        return {"ok": True, "package": pkg}
+
+    if op == "cgroup_stats":
+        cg = cfg.cgroup_dir
+        pressure_raw = read_bounded_no_follow(cg / "memory.pressure")
+        return {
+            "ok": True,
+            "cgroup_path": str(cg),
+            "memory_current_bytes": parse_optional_int(read_bounded_no_follow(cg / "memory.current")),
+            "memory_peak_bytes": parse_optional_int(read_bounded_no_follow(cg / "memory.peak")),
+            "memory_high_bytes": parse_optional_int(read_bounded_no_follow(cg / "memory.high")),
+            "memory_max_bytes": parse_optional_int(read_bounded_no_follow(cg / "memory.max")),
+            "pids_current": parse_optional_int(read_bounded_no_follow(cg / "pids.current")),
+            "pids_max": parse_optional_int(read_bounded_no_follow(cg / "pids.max")),
+            "memory_pressure": pressure_raw.strip() if pressure_raw is not None else None,
+        }
+
+    if op == "binder_stats":
+        mount_count = _count_binderfs_mounts(cfg.mountinfo_path)
+        binderfs_dir = cfg.dev_dir / "binderfs"
+        nodes: list[str] = []
+        if binderfs_dir.is_dir() and not binderfs_dir.is_symlink():
+            try:
+                nodes = sorted(entry.name for entry in os.scandir(binderfs_dir))
+            except OSError:
+                nodes = []
+        stats_path = binderfs_dir / "binder_logs/stats"
+        stats_text = read_bounded_no_follow(stats_path, max_bytes=2048)
+        binder_logs_available = stats_text is not None or stats_path.is_file()
+        resp: dict[str, Any] = {
+            "ok": True,
+            "mount_count": mount_count,
+            "binder_logs_available": binder_logs_available,
+            "nodes": nodes,
+        }
+        if stats_text is not None:
+            resp["stats_summary"] = stats_text.strip()[:1024]
+        return resp
+
+    if op == "multi_window_status":
+        rc_mw, out_mw, _err_mw, run_err = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/getprop", "persist.waydroid.multi_windows"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc_mw)
+        rc_ff, out_ff, _err_ff, run_err_ff = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/settings", "get", "global", "enable_freeform_support"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err_ff is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err_ff, exit_code=rc_ff)
+        rc_fr, out_fr, _err_fr, run_err_fr = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/settings", "get", "global", "force_resizable_activities"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err_fr is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err_fr, exit_code=rc_fr)
+        rc_nr, out_nr, _err_nr, run_err_nr = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/settings", "get", "global", "enable_non_resizable_multi_window"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err_nr is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err_nr, exit_code=rc_nr)
+        return {
+            "ok": True,
+            "multi_windows": rc_mw == 0 and out_mw.strip().lower() in ("true", "1"),
+            "freeform_support": rc_ff == 0 and out_ff.strip() == "1",
+            "force_resizable_activities": rc_fr == 0 and out_fr.strip() == "1",
+            "non_resizable_multi_window": rc_nr == 0 and out_nr.strip() == "1",
+        }
+
+    if op == "multi_window_enable":
+        for setting_key in (
+            "enable_freeform_support",
+            "force_resizable_activities",
+            "enable_non_resizable_multi_window",
+        ):
+            rc, out, err, run_err = _run_native_container_cmd(
+                cfg,
+                ["/system/bin/settings", "put", "global", setting_key, "1"],
+                timeout=COMMAND_TIMEOUT_SECS,
+            )
+            if run_err is not None:
+                return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+            if rc != 0:
+                return error_response(
+                    "ERR_COMMAND_FAILED",
+                    err.strip() or out.strip() or f"settings put {setting_key} exited with {rc}",
+                    exit_code=rc,
+                )
+        rc_mw, out_mw, _err_mw, run_err_mw = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/getprop", "persist.waydroid.multi_windows"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err_mw is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err_mw, exit_code=rc_mw)
+        return {
+            "ok": True,
+            "multi_windows": rc_mw == 0 and out_mw.strip().lower() in ("true", "1"),
+            "freeform_support": True,
+            "force_resizable_activities": True,
+            "non_resizable_multi_window": True,
+        }
+
+    if op == "task_list":
+        # Android 12/13 (API 33 / LineageOS 20) removed `am stack list`; use
+        # `dumpsys activity activities` as the primary A13 source of truth.
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/dumpsys", "activity", "activities"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"dumpsys activity activities exited with status {rc}",
+                exit_code=rc,
+            )
+        tasks = parse_dumpsys_activity_tasks(out)
+        return {"ok": True, "tasks": tasks, "raw_lines": len(out.splitlines())}
+
+    if op == "task_resize":
+        task_id = req.get("task_id")
+        left = req.get("left")
+        top = req.get("top")
+        right = req.get("right")
+        bottom = req.get("bottom")
+        if (
+            isinstance(task_id, bool)
+            or not isinstance(task_id, int)
+            or task_id <= 0
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in (left, top, right, bottom))
+        ):
+            return error_response("ERR_INVALID_ARG", "task_resize requires positive integer task_id and integer bounds")
+        if left < 0 or top < 0 or right <= left or bottom <= top:
+            return error_response("ERR_INVALID_ARG", "Invalid task_resize bounds rectangle")
+        width = (right - left) & ~1
+        height = (bottom - top) & ~1
+        if width < 320 or height < 320 or width > 7680 or height > 4320:
+            return error_response("ERR_INVALID_ARG", "Task dimensions out of bounds (320..7680 x 320..4320)")
+        aligned_right = left + width
+        aligned_bottom = top + height
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg,
+            [
+                "/system/bin/am",
+                "task",
+                "resize",
+                str(task_id),
+                str(left),
+                str(top),
+                str(aligned_right),
+                str(aligned_bottom),
+            ],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"am task resize exited with status {rc}",
+                exit_code=rc,
+            )
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "bounds": {"left": left, "top": top, "right": aligned_right, "bottom": aligned_bottom},
+        }
+
+    if op == "task_focus":
+        task_id = req.get("task_id")
+        if isinstance(task_id, bool) or not isinstance(task_id, int) or task_id <= 0:
+            return error_response("ERR_INVALID_ARG", "task_focus requires positive integer task_id")
+        # AOSP 13 does NOT provide `/system/bin/am task focus`; resolve the task via
+        # `dumpsys activity activities` and reorder its activity (or package) to front.
+        rc, out, err, run_err = _run_native_container_cmd(
+            cfg,
+            ["/system/bin/dumpsys", "activity", "activities"],
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", run_err, exit_code=rc)
+        if rc != 0:
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                err.strip() or out.strip() or f"dumpsys activity activities exited with status {rc}",
+                exit_code=rc,
+            )
+        tasks = parse_dumpsys_activity_tasks(out)
+        target_task = next((t for t in tasks if t.get("task_id") == task_id), None)
+        if target_task is None:
+            return error_response("ERR_TASK_NOT_FOUND", f"Android task {task_id} not found")
+
+        pkg = validate_package(target_task.get("package"))
+        if pkg is None:
+            return error_response("ERR_TASK_NOT_FOUND", f"Android task {task_id} not found")
+
+        raw_act = target_task.get("activity")
+        act = validate_activity(raw_act) if raw_act is not None else None
+        if act is not None:
+            focus_cmd = [
+                "/system/bin/am",
+                "start",
+                "--user",
+                "0",
+                "--activity-reorder-to-front",
+                "-n",
+                f"{pkg}/{act}",
+            ]
+            focus_method = "am_reorder_to_front"
+        else:
+            focus_cmd = [
+                "/system/bin/monkey",
+                "-p",
+                pkg,
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "1",
+            ]
+            focus_method = "monkey_launcher"
+
+        f_rc, f_out, f_err, f_run_err = _run_native_container_cmd(
+            cfg,
+            focus_cmd,
+            timeout=COMMAND_TIMEOUT_SECS,
+        )
+        if f_run_err is not None:
+            return error_response("ERR_RUNTIME_UNAVAILABLE", f_run_err, exit_code=f_rc)
+        f_out_lower = f_out.lower()
+        if f_rc != 0 or any(
+            tok in f_out_lower
+            for tok in ("error:", "error type", "does not exist", "no activities found to run")
+        ):
+            return error_response(
+                "ERR_COMMAND_FAILED",
+                f_err.strip() or f_out.strip() or f"task_focus ({focus_method}) exited with status {f_rc}",
+                exit_code=f_rc,
+            )
+        resp_focus: dict[str, Any] = {
+            "ok": True,
+            "task_id": task_id,
+            "package": pkg,
+            "method": focus_method,
+        }
+        if act is not None:
+            resp_focus["activity"] = act
+        return resp_focus
+
+    return error_response("ERR_UNSUPPORTED_OP", f"Unsupported broker operation: {op!r}")
+
+
+def read_single_line_request(conn: socket.socket) -> bytes:
+    """Read a single newline-delimited JSON line up to MAX_REQUEST_BYTES within an overall deadline."""
+    buf = bytearray()
+    deadline = time.monotonic() + SOCKET_TIMEOUT_SECS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("Overall request read deadline exceeded")
+        conn.settimeout(remaining)
+        chunk = conn.recv(min(4096, MAX_REQUEST_BYTES + 2 - len(buf)))
+        if not chunk:
+            break
+        nl_idx = chunk.find(b"\n")
+        if nl_idx != -1:
+            buf.extend(chunk[:nl_idx])
+            if len(buf) > MAX_REQUEST_BYTES:
+                raise PayloadTooLargeError("Request exceeds 4096-byte limit")
+            return bytes(buf)
+        buf.extend(chunk)
+        if len(buf) > MAX_REQUEST_BYTES:
+            raise PayloadTooLargeError("Request exceeds 4096-byte limit")
+    if len(buf) > MAX_REQUEST_BYTES:
+        raise PayloadTooLargeError("Request exceeds 4096-byte limit")
+    return bytes(buf)
+
+
+def send_json_line(conn: socket.socket, payload: dict[str, Any]) -> None:
+    raw = (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("ascii")
+    conn.sendall(raw)
+
+
+def handle_client(conn: socket.socket, cfg: BrokerConfig, sem: threading.Semaphore) -> None:
+    try:
+        conn.settimeout(SOCKET_TIMEOUT_SECS)
+        try:
+            raw_cred = conn.getsockopt(socket.SOL_SOCKET, SO_PEERCRED, UCRED_STRUCT.size)
+            _pid, peer_uid, _peer_gid = UCRED_STRUCT.unpack(raw_cred)
+        except OSError:
+            send_json_line(
+                conn,
+                error_response("ERR_FORBIDDEN", "Failed to read peer credentials via SO_PEERCRED"),
+            )
+            return
+
+        if not is_uid_authorized(peer_uid, cfg.allow_uids):
+            send_json_line(
+                conn,
+                error_response("ERR_FORBIDDEN", f"Unauthorized peer UID: {peer_uid}"),
+            )
+            return
+
+        try:
+            line = read_single_line_request(conn)
+        except PayloadTooLargeError as exc:
+            send_json_line(conn, error_response("ERR_PAYLOAD_TOO_LARGE", str(exc)))
+            return
+        except socket.timeout:
+            send_json_line(conn, error_response("ERR_TIMEOUT", "Request read timed out"))
+            return
+
+        if not line.strip():
+            send_json_line(conn, error_response("ERR_INVALID_JSON", "Empty request"))
+            return
+
+        try:
+            req = json.loads(line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            send_json_line(conn, error_response("ERR_INVALID_JSON", "Malformed JSON request"))
+            return
+
+        if not isinstance(req, dict):
+            send_json_line(conn, error_response("ERR_INVALID_JSON", "Request must be a JSON object"))
+            return
+
+        resp = dispatch_request(req, cfg)
+        send_json_line(conn, resp)
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        sem.release()
+
+
+def prepare_socket_path(sock_path: pathlib.Path) -> None:
+    if not str(sock_path) or ".." in sock_path.parts:
+        raise RuntimeError(f"Invalid broker socket path: {sock_path}")
+    parent = sock_path.parent
+    if os.path.lexists(parent):
+        pst = os.lstat(parent)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISDIR(pst.st_mode):
+            raise RuntimeError(f"Refusing symlink or non-directory socket parent: {parent}")
+    else:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+        os.chmod(parent, 0o755)
+
+    if os.path.lexists(sock_path):
+        st = os.lstat(sock_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise RuntimeError(f"Refusing symlink at broker socket path: {sock_path}")
+        if not stat.S_ISSOCK(st.st_mode):
+            raise RuntimeError(f"Refusing non-socket path at broker socket path: {sock_path}")
+        os.unlink(sock_path)
+
+
+def parse_allow_uids(cli_uids: list[int], env_val: str | None) -> frozenset[int]:
+    uids = set(cli_uids)
+    if env_val:
+        for part in env_val.split(","):
+            part = part.strip()
+            if part:
+                uids.add(int(part))
+    return frozenset(uids)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mark-waydroid-brokerd",
+        description="Least-privilege Waydroid allowlist broker daemon",
+    )
+    parser.add_argument(
+        "--socket",
+        default=os.environ.get("MAI_WAYDROID_BROKER_SOCK", DEFAULT_SOCKET_PATH),
+        help="Unix domain socket path",
+    )
+    parser.add_argument(
+        "--waydroid-bin",
+        default=os.environ.get(
+            "MAI_BROKER_WAYDROID_BIN", shutil.which("waydroid") or "/usr/bin/waydroid"
+        ),
+        help="Path to waydroid executable",
+    )
+    parser.add_argument(
+        "--lxc-info-bin",
+        default=os.environ.get(
+            "MAI_BROKER_LXC_INFO_BIN", shutil.which("lxc-info") or "/usr/bin/lxc-info"
+        ),
+        help="Path to lxc-info executable",
+    )
+    parser.add_argument(
+        "--lxc-path",
+        default=os.environ.get("MAI_BROKER_LXC_PATH", DEFAULT_LXC_PATH),
+        help="Path to Waydroid LXC container directory (default /var/lib/waydroid/lxc)",
+    )
+    parser.add_argument(
+        "--lxc-attach-bin",
+        default=os.environ.get(
+            "MAI_BROKER_LXC_ATTACH_BIN", shutil.which("lxc-attach") or DEFAULT_LXC_ATTACH_BIN
+        ),
+        help="Path to lxc-attach executable for direct native container probes",
+    )
+    parser.add_argument(
+        "--lxc-unfreeze-bin",
+        default=os.environ.get(
+            "MAI_BROKER_LXC_UNFREEZE_BIN", shutil.which("lxc-unfreeze") or DEFAULT_LXC_UNFREEZE_BIN
+        ),
+        help="Path to lxc-unfreeze executable to wake idle FROZEN containers",
+    )
+    parser.add_argument(
+        "--cgroup-dir",
+        default=os.environ.get("MAI_BROKER_CGROUP_DIR", DEFAULT_CGROUP_DIR),
+        help="Path to waydroid-container cgroup v2 directory",
+    )
+    parser.add_argument(
+        "--dev-dir",
+        default=os.environ.get("MAI_BROKER_DEV_DIR", DEFAULT_DEV_DIR),
+        help="Device directory root (default /dev)",
+    )
+    parser.add_argument(
+        "--mountinfo-path",
+        default=os.environ.get("MAI_BROKER_MOUNTINFO_PATH", DEFAULT_MOUNTINFO_PATH),
+        help="Path to proc mountinfo file",
+    )
+    parser.add_argument(
+        "--allow-uid",
+        type=int,
+        action="append",
+        default=[],
+        help="Additional peer UID permitted to connect (repeatable, for testing)",
+    )
+    return parser
+
+
+def serve_forever(cfg: BrokerConfig) -> int:
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    if cfg.socket_spec.startswith("@"):
+        abstract_name = cfg.socket_spec[1:]
+        if not abstract_name or len(abstract_name) > 100 or not re.fullmatch(r"[A-Za-z0-9_.-]+", abstract_name):
+            raise RuntimeError(f"Invalid abstract broker socket name: {cfg.socket_spec!r}")
+        server.bind("\0" + abstract_name)
+    else:
+        assert cfg.socket_path is not None
+        prepare_socket_path(cfg.socket_path)
+        old_umask = os.umask(0o177)
+        try:
+            server.bind(str(cfg.socket_path))
+            os.chmod(cfg.socket_path, 0o666)
+        finally:
+            os.umask(old_umask)
+
+    server.listen(32)
+    server.setblocking(False)
+
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    sem = threading.Semaphore(MAX_CONCURRENT_CONNS)
+    try:
+        while not stop_event.is_set():
+            try:
+                readable, _, _ = select.select([server], [], [], 0.25)
+            except InterruptedError:
+                continue
+            if not readable:
+                continue
+            try:
+                conn, _ = server.accept()
+            except BlockingIOError:
+                continue
+            except OSError:
+                if stop_event.is_set():
+                    break
+                continue
+            if not sem.acquire(blocking=False):
+                try:
+                    send_json_line(
+                        conn,
+                        error_response("ERR_BUSY", "Broker connection limit reached"),
+                    )
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+                continue
+            worker = threading.Thread(
+                target=handle_client,
+                args=(conn, cfg, sem),
+                daemon=True,
+            )
+            worker.start()
+    finally:
+        try:
+            server.close()
+        except OSError:
+            pass
+        try:
+            if (
+                cfg.socket_path is not None
+                and os.path.lexists(cfg.socket_path)
+                and stat.S_ISSOCK(os.lstat(cfg.socket_path).st_mode)
+            ):
+                os.unlink(cfg.socket_path)
+        except OSError:
+            pass
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    allow_uids = parse_allow_uids(args.allow_uid, os.environ.get("MAI_BROKER_ALLOW_UID"))
+    cfg = BrokerConfig(
+        socket_spec=args.socket,
+        waydroid_bin=args.waydroid_bin,
+        lxc_info_bin=args.lxc_info_bin,
+        lxc_attach_bin=args.lxc_attach_bin,
+        lxc_unfreeze_bin=args.lxc_unfreeze_bin,
+        lxc_path=pathlib.Path(args.lxc_path),
+        cgroup_dir=pathlib.Path(args.cgroup_dir),
+        dev_dir=pathlib.Path(args.dev_dir),
+        mountinfo_path=pathlib.Path(args.mountinfo_path),
+        allow_uids=allow_uids,
+    )
+    return serve_forever(cfg)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

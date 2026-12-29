@@ -1,18 +1,10 @@
 //! Application state management
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
-use super::{AppConfig, AppHandle, AppId, AppRuntimeInfo, AppState, MaiError, MaiResult, WindowId};
+use super::AppState;
 
 /// Application state machine with validation
 pub struct AppStateMachine {

@@ -5,7 +5,7 @@
 //! poll or fabricate physical input events.
 
 use super::{InputBridgeError, InputEvent};
-use tracing::{info, warn};
+use tracing::info;
 use wayland_client::Connection;
 
 /// Wayland input handler.

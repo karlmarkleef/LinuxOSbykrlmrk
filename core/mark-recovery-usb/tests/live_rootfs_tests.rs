@@ -132,7 +132,7 @@ fn sddm_is_installed_and_autologins_into_mark_session() {
         autologin.contains("Session=mark-hyprland.desktop"),
         "{autologin}"
     );
-    assert!(autologin.contains("Relogin=true"), "{autologin}");
+    assert!(autologin.contains("Relogin=false"), "{autologin}");
 
     // The default X11 greeter must be complete; the Qt6 greeter and Xorg are
     // the components SDDM actually uses with DisplayServer=x11.

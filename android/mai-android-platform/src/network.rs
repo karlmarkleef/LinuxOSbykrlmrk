@@ -1,21 +1,17 @@
 //! Network management for Android containers
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
 
 use super::{
     AndroidPlatformConfig, AndroidPlatformError, BridgeConfig, IptablesRule, NetworkConfig,
-    NetworkMode, PortMapping, Protocol,
+    NetworkMode,
 };
 
 /// Network manager for Android containers
@@ -97,12 +93,12 @@ impl NetworkManager {
 
         // Configure bridge settings
         let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", &format!("net.bridge.bridge-nf-call-iptables=1")])
+            .args(["-w", "net.bridge.bridge-nf-call-iptables=1"])
             .output()
             .await;
 
         let _ = tokio::process::Command::new("sysctl")
-            .args(["-w", &format!("net.bridge.bridge-nf-call-ip6tables=1")])
+            .args(["-w", "net.bridge.bridge-nf-call-ip6tables=1"])
             .output()
             .await;
 
@@ -361,6 +357,240 @@ impl NetworkManager {
 
         Ok(())
     }
+}
+
+impl NetworkManager {
+    /// Inspect host network availability and capabilities
+    pub async fn inspect_host_network(&self) -> Result<HostNetworkInfo, AndroidPlatformError> {
+        let mut info = HostNetworkInfo::default();
+
+        // Check if bridge already exists
+        let output = tokio::process::Command::new("ip")
+            .args(["link", "show", "mai-bridge"])
+            .output()
+            .await
+            .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
+
+        info.bridge_exists = output.status.success();
+
+        // Check IP forwarding
+        let output = tokio::process::Command::new("sysctl")
+            .args(["net.ipv4.ip_forward"])
+            .output()
+            .await
+            .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            info.ipv4_forwarding = stdout.contains("= 1");
+        }
+
+        // Check iptables availability
+        let output = tokio::process::Command::new("iptables")
+            .args(["-L"])
+            .output()
+            .await;
+        info.iptables_available = output.is_ok() && output.unwrap().status.success();
+
+        // Check bridge kernel module
+        let output = tokio::process::Command::new("lsmod")
+            .args(["bridge"])
+            .output()
+            .await
+            .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
+        info.bridge_module_loaded = output.status.success() && !output.stdout.is_empty();
+
+        // Check veth support
+        let output = tokio::process::Command::new("ip")
+            .args(["link", "help"])
+            .output()
+            .await
+            .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
+        info.veth_supported = output.status.success();
+
+        // Get available network interfaces
+        let output = tokio::process::Command::new("ip")
+            .args(["-j", "link", "show"])
+            .output()
+            .await
+            .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
+
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Ok(interfaces) = serde_json::from_str::<serde_json::Value>(&stdout)
+                && let Some(arr) = interfaces.as_array()
+            {
+                for iface in arr {
+                    if let Some(name) = iface.get("ifname").and_then(|v| v.as_str()) {
+                        info.available_interfaces.push(name.to_string());
+                    }
+                }
+            }
+        }
+
+        // Check DNS resolution
+        info.dns_working = self.check_dns().await;
+
+        Ok(info)
+    }
+
+    /// Check DNS resolution capability
+    async fn check_dns(&self) -> bool {
+        let output = tokio::process::Command::new("getent")
+            .args(["hosts", "google.com"])
+            .output()
+            .await;
+        output.is_ok_and(|o| o.status.success())
+    }
+
+    /// Validate network configuration for Android runtime
+    pub async fn validate_android_network_config(
+        &self,
+        config: &NetworkConfig,
+    ) -> Result<NetworkValidationResult, AndroidPlatformError> {
+        let mut result = NetworkValidationResult::default();
+
+        // Validate IP address format
+        if let Some(ip) = &config.ipv4_address {
+            result.ip_valid = Self::validate_cidr(ip);
+        }
+
+        // Validate gateway reachable (basic check)
+        if let Some(gw) = &config.ipv4_gateway {
+            result.gateway_valid = Self::validate_ip(gw);
+        }
+
+        // Validate DNS servers
+        for dns in &config.dns_servers {
+            if Self::validate_ip(dns) {
+                result.valid_dns_servers.push(dns.clone());
+            }
+        }
+
+        // Check if bridge exists for bridge mode
+        if config.mode == NetworkMode::Bridge {
+            let output = tokio::process::Command::new("ip")
+                .args(["link", "show", "mai-bridge"])
+                .output()
+                .await
+                .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
+            result.bridge_ready = output.status.success();
+        }
+
+        // Check MTU
+        if config.mtu >= 576 && config.mtu <= 9000 {
+            result.mtu_valid = true;
+        }
+
+        result.overall_valid = result.ip_valid
+            && result.gateway_valid
+            && !result.valid_dns_servers.is_empty()
+            && result.bridge_ready
+            && result.mtu_valid;
+
+        Ok(result)
+    }
+
+    /// Validate CIDR notation
+    fn validate_cidr(cidr: &str) -> bool {
+        let parts: Vec<&str> = cidr.split('/').collect();
+        if parts.len() != 2 {
+            return false;
+        }
+        Self::validate_ip(parts[0]) && parts[1].parse::<u8>().is_ok_and(|p| p <= 32)
+    }
+
+    /// Validate IP address
+    fn validate_ip(ip: &str) -> bool {
+        ip.parse::<std::net::IpAddr>().is_ok()
+    }
+
+    /// Get network capabilities report
+    pub async fn get_capabilities(&self) -> HostNetworkCapabilities {
+        let mut caps = HostNetworkCapabilities::default();
+
+        // Check kernel modules
+        let modules = ["bridge", "veth", "vhost_net", "vhost_vsock", "br_netfilter"];
+        for module in modules {
+            let output = tokio::process::Command::new("lsmod")
+                .args([module])
+                .output()
+                .await;
+            if let Ok(o) = output
+                && o.status.success()
+                && !o.stdout.is_empty()
+            {
+                caps.kernel_modules.push(module.to_string());
+            }
+        }
+
+        // Check tools
+        let tools = ["ip", "iptables", "bridge", "tc", "ethtool"];
+        for tool in tools {
+            let output = tokio::process::Command::new("which")
+                .arg(tool)
+                .output()
+                .await;
+            if let Ok(o) = output
+                && o.status.success()
+            {
+                caps.available_tools.push(tool.to_string());
+            }
+        }
+
+        // Check sysctl parameters
+        let params = [
+            ("net.ipv4.ip_forward", "IPv4 forwarding"),
+            ("net.ipv6.conf.all.forwarding", "IPv6 forwarding"),
+            ("net.bridge.bridge-nf-call-iptables", "Bridge iptables"),
+            ("net.bridge.bridge-nf-call-ip6tables", "Bridge ip6tables"),
+        ];
+        for (param, desc) in params {
+            let output = tokio::process::Command::new("sysctl")
+                .args([param])
+                .output()
+                .await;
+            if let Ok(o) = output
+                && o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("= 1")
+            {
+                caps.sysctl_enabled.push(desc.to_string());
+            }
+        }
+
+        caps
+    }
+}
+
+/// Host network information
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HostNetworkInfo {
+    pub bridge_exists: bool,
+    pub ipv4_forwarding: bool,
+    pub iptables_available: bool,
+    pub bridge_module_loaded: bool,
+    pub veth_supported: bool,
+    pub available_interfaces: Vec<String>,
+    pub dns_working: bool,
+}
+
+/// Network validation result
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NetworkValidationResult {
+    pub ip_valid: bool,
+    pub gateway_valid: bool,
+    pub valid_dns_servers: Vec<String>,
+    pub bridge_ready: bool,
+    pub mtu_valid: bool,
+    pub overall_valid: bool,
+}
+
+/// Host network capabilities
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HostNetworkCapabilities {
+    pub kernel_modules: Vec<String>,
+    pub available_tools: Vec<String>,
+    pub sysctl_enabled: Vec<String>,
 }
 
 impl Default for NetworkManager {

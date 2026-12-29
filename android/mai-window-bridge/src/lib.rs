@@ -10,19 +10,16 @@ pub mod surface_sync;
 pub mod wayland_foreign;
 pub mod window_manager;
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tracing::{error, info};
 
-use crate::window_manager::{WindowConfig, WindowState, WindowStateType, WindowSurface};
+use crate::window_manager::{WindowConfig, WindowState};
 
 /// Result type for window bridge operations
 pub type WindowBridgeResult<T> = Result<T, WindowBridgeError>;
@@ -117,7 +114,7 @@ impl Default for Size {
 }
 
 /// Position on screen
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Position {
     pub x: i32,
     pub y: i32,
@@ -129,15 +126,10 @@ impl Position {
     }
 }
 
-impl Default for Position {
-    fn default() -> Self {
-        Position { x: 0, y: 0 }
-    }
-}
-
 /// Surface transform/rotation
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Transform {
+    #[default]
     Normal,
     Rotated90,
     Rotated180,
@@ -146,12 +138,6 @@ pub enum Transform {
     Flipped90,
     Flipped180,
     Flipped270,
-}
-
-impl Default for Transform {
-    fn default() -> Self {
-        Transform::Normal
-    }
 }
 
 /// Surface configuration
@@ -213,9 +199,7 @@ impl AndroidSurface {
         self.config.transform = transform;
     }
 
-    pub fn set_scale(&mut self, scale: f32) {
-        self.config.scale_factor = scale.max(0.1).min(10.0);
-    }
+    pub fn set_scale(&mut self, scale: f32) {}
 
     pub fn set_alpha(&mut self, alpha: f32) {
         self.config.alpha = alpha.clamp(0.0, 1.0);
@@ -225,7 +209,7 @@ impl AndroidSurface {
         self.config.visible = visible;
     }
 
-    pub fn set_position(&mut self, x: i32, y: i32) {
+    pub fn set_position(&mut self, x: i32, _y: i32) {
         // Position is managed by the window manager
     }
 

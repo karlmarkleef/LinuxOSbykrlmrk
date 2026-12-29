@@ -64,6 +64,54 @@ def main() -> int:
         match = re.search(r'^iso_version="([^"]+)"$', definition, re.MULTILINE)
         check(match is not None and match.group(1) == expected_identity,
               f"{profile.name} ISO identity matches VERSION and BUILD_ID")
+        etc_osrel = profile / "airootfs/etc/os-release"
+        hook_osrel = profile / "airootfs/etc/pacman.d/hooks/99-marklinux-os-release.hook"
+        static_lib_osrel = profile / "airootfs/usr/lib/os-release"
+        check(etc_osrel.is_file() and hook_osrel.is_file() and not static_lib_osrel.exists(),
+              f"{profile.name} overlay defines /etc/os-release and ALPM sync hook (no pacstrap conflict on /usr/lib/os-release)")
+        etc_text = etc_osrel.read_text(encoding="utf-8")
+        hook_text = hook_osrel.read_text(encoding="utf-8")
+        check("/usr/bin/install -Dm644 /etc/os-release /usr/lib/os-release" in hook_text,
+              f"{profile.name} ALPM hook syncs /etc/os-release to /usr/lib/os-release")
+        check(
+            f'PRETTY_NAME="Mark Linux {version}"' in etc_text
+            and f'VERSION="{version}"' in etc_text
+            and f'VERSION_ID="{version}"' in etc_text
+            and f'BUILD_ID="{build_id}"' in etc_text
+            and "ID=marklinux" in etc_text,
+            f"{profile.name} os-release matches VERSION ({version}) and BUILD_ID ({build_id})",
+        )
+
+    desktop_lsb = (PROFILE_DESKTOP / "airootfs/etc/marklinux-lsb-release").read_text(encoding="utf-8")
+    desktop_lsb_hook = (
+        PROFILE_DESKTOP / "airootfs/etc/pacman.d/hooks/98-marklinux-lsb-release.hook"
+    ).read_text(encoding="utf-8")
+    check(
+        "Target = lsb-release" in desktop_lsb_hook
+        and "/usr/bin/install -Dm644 /etc/marklinux-lsb-release /etc/lsb-release" in desktop_lsb_hook,
+        "desktop ALPM hook syncs /etc/marklinux-lsb-release to /etc/lsb-release",
+    )
+    check(
+        not (PROFILE_DESKTOP / "airootfs/etc/lsb-release").exists(),
+        "desktop overlay has no static /etc/lsb-release colliding with lsb-release package",
+    )
+    desktop_issue = (PROFILE_DESKTOP / "airootfs/etc/issue").read_text(encoding="utf-8")
+    desktop_motd = (PROFILE_DESKTOP / "airootfs/etc/motd").read_text(encoding="utf-8")
+    desktop_plan = (PROFILE_DESKTOP / "airootfs/usr/share/marklinux/installer/plan.py").read_text(encoding="utf-8")
+    check(
+        f'DISTRIB_RELEASE="{version}"' in desktop_lsb
+        and f'DISTRIB_DESCRIPTION="Mark Linux {version}"' in desktop_lsb
+        and f"Mark Linux {version}" in desktop_issue
+        and f"Mark Linux {version} (build {build_id})" in desktop_motd,
+        "desktop lsb-release, issue, and motd match VERSION and BUILD_ID",
+    )
+    check(
+        "0.0.1_dev" not in desktop_plan
+        and "0.0.2_dev" not in desktop_plan
+        and "1101126_1" not in desktop_plan
+        and "201126_021" not in desktop_plan,
+        "desktop installer plan.py contains no stale 0.0.1_dev/0.0.2_dev version literals",
+    )
 
     base_packages = manifest(ROOT / "os/packages/base.x86_64")
     desktop_packages = manifest(ROOT / "os/packages/desktop.x86_64")
@@ -71,10 +119,17 @@ def main() -> int:
     check(len(desktop_packages) == len(set(desktop_packages)), "desktop add-on manifest has no duplicates")
     check(manifest(PROFILE_BASE / "packages.x86_64") == base_packages,
           "base ArchISO profile matches its package manifest")
-    check(manifest(PROFILE_DESKTOP / "packages.x86_64") == base_packages + desktop_packages,
-          "desktop ArchISO profile matches base plus desktop manifests")
-    check({"hyprland", "waybar", "hyprpaper", "nvidia-open", "amd-ucode", "unzip", "zip"}
-          <= set(desktop_packages), "desktop set includes the selected session, host firmware, and archive tools")
+    check(manifest(PROFILE_DESKTOP / "packages.x86_64") == desktop_packages,
+          "desktop ArchISO profile matches desktop package manifest")
+    check((set(base_packages) - {"linux"}) <= set(desktop_packages),
+          "desktop ArchISO profile includes all non-kernel base packages")
+    check("linux-zen" in desktop_packages and "linux" not in desktop_packages,
+          "desktop ArchISO profile uses single Binder-enabled linux-zen kernel")
+    check({"hyprland", "quickshell", "sddm", "hyprpaper", "linux-zen",
+           "linux-zen-headers", "nvidia-open-dkms", "amd-ucode", "intel-ucode",
+           "lxc", "waydroid", "unzip", "zip"}
+          <= set(desktop_packages),
+          "desktop set includes session, display manager, Binder kernel, microcode, Waydroid/LXC, and archive tools")
     boot_configs = [
         PROFILE_DESKTOP / "syslinux/syslinux-linux.cfg",
         PROFILE_DESKTOP / "grub/grub.cfg",
@@ -82,8 +137,12 @@ def main() -> int:
         PROFILE_DESKTOP / "efiboot/loader/entries/01-archiso-linux.conf",
     ]
     check(all("/boot/amd-ucode.img" in path.read_text(encoding="utf-8")
+              and "/boot/intel-ucode.img" in path.read_text(encoding="utf-8")
               and "/boot/%ARCH%/amd-ucode.img" not in path.read_text(encoding="utf-8")
-              for path in boot_configs), "BIOS and UEFI configs use the ISO's actual AMD microcode path")
+              and "/vmlinuz-linux-zen" in path.read_text(encoding="utf-8")
+              and "/initramfs-linux-zen.img" in path.read_text(encoding="utf-8")
+              for path in boot_configs),
+          "BIOS and UEFI configs use linux-zen and actual Intel/AMD microcode paths")
 
     rootfs = PROFILE_DESKTOP / "airootfs"
     generated_python_cache = list(rootfs.rglob("__pycache__")) + list(rootfs.rglob("*.pyc"))
@@ -188,9 +247,11 @@ def main() -> int:
 
     shadow = (rootfs / "etc/shadow").read_text(encoding="utf-8").splitlines()
     check(bool(shadow) and shadow[0].startswith("root:!:"), "desktop live root password is locked")
+    check(all(len(line.split(":")) == 9 for line in shadow if line),
+          "desktop live /etc/shadow entries have valid 9-field format")
     for name in ("mark-welcome", "mark-quick-settings", "mark-profile-menu",
                  "mark-profile", "mark-effects-toggle", "marklinux-live-user",
-                 "mark-hardware-report", "mark-installer",
+                 "mark-hardware-report", "mark-installer", "mark-pacman-keyring-repair",
                  "mark-windows-vm", "mark-windows-apps", "mark-android-launch",
                  "mark-adobe-compat"):
         check((rootfs / "usr/local/bin" / name).is_file(), f"desktop command exists: {name}")
@@ -205,17 +266,79 @@ def main() -> int:
         if path.is_file()
     }
     staged_commands = {
+        "/usr/local/bin/mai-package-service",
+        "/usr/local/bin/mai-bluetooth-bridge",
         "/usr/local/bin/mark-hardware",
         "/usr/local/bin/mark-runtime",
         "/usr/local/bin/mark-pe-inspect",
         "/usr/local/bin/mark-apk-inspect",
         "/usr/local/bin/mark-android-manager",
         "/usr/local/bin/mark-apk",
+        "/usr/local/bin/leos-terminal",
+        "/usr/local/bin/leos-notepad",
+        "/usr/local/bin/leos-notification-center",
+        "/usr/local/bin/leos-paint",
+        "/usr/local/bin/leos-screenshot",
+        "/usr/local/bin/mark-installer-ui",
     }
     missing_permissions = (overlay_commands | staged_commands) - listed_commands
     check(not missing_permissions,
           "desktop overlay and staged commands declare executable permissions"
           + (f": {sorted(missing_permissions)}" if missing_permissions else ""))
+
+    # UI consistency checks: zero legacy 0.0.1_dev binaries, zero competing ii shell,
+    # mark-welcome uses leos-terminal, and every .desktop Exec target exists or is staged.
+    check(
+        not (rootfs / "usr/local/bin/mark-settings").exists()
+        and not (rootfs / "usr/local/bin/mark-power-menu").exists(),
+        "desktop overlay contains no legacy excluded mark-settings or mark-power-menu binaries",
+    )
+    check(
+        not (rootfs / "etc/skel/.config/quickshell/ii").exists(),
+        "desktop overlay contains no competing quickshell/ii config (Caelestia is sole shell)",
+    )
+    welcome_src = (rootfs / "usr/local/bin/mark-welcome").read_text(encoding="utf-8")
+    check("leos-terminal" in welcome_src and '"Terminal") foot' not in welcome_src,
+          "mark-welcome launches leos-terminal instead of foot")
+    installer_wrapper_src = (rootfs / "usr/local/bin/mark-installer").read_text(encoding="utf-8")
+    check("/usr/local/bin/mark-installer-ui" in installer_wrapper_src,
+          "mark-installer launches modern Qt6/QML mark-installer-ui frontend")
+    localtime_link = rootfs / "etc/localtime"
+    check(localtime_link.is_symlink() and str(localtime_link.readlink()) == "/usr/share/zoneinfo/UTC",
+          "desktop live overlay defines /etc/localtime -> /usr/share/zoneinfo/UTC")
+    vconsole_path = rootfs / "etc/vconsole.conf"
+    check(vconsole_path.is_file() and "KEYMAP=us" in vconsole_path.read_text(encoding="utf-8"),
+          "desktop live overlay defines /etc/vconsole.conf with KEYMAP=us")
+    firstboot_dropin = rootfs / "etc/systemd/system/systemd-firstboot.service.d/10-marklinux-no-prompt.conf"
+    firstboot_text = firstboot_dropin.read_text(encoding="utf-8") if firstboot_dropin.is_file() else ""
+    firstboot_active = "\n".join(
+        line.strip() for line in firstboot_text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    check(
+        firstboot_dropin.is_file()
+        and "ExecStart=" in firstboot_active.splitlines()
+        and "StandardInput=null" in firstboot_active
+        and "--welcome=no" in firstboot_active
+        and "--chrome=no" in firstboot_active
+        and "--prompt-" not in firstboot_active,
+        "desktop overlay suppresses interactive systemd-firstboot TUI non-interactively",
+    )
+    broken_desktop_entries = []
+    available_execs = {p.name for p in (rootfs / "usr/local/bin").iterdir() if p.is_file()} | {
+        p.rsplit("/", 1)[-1] for p in staged_commands
+    }
+    for desktop_file in sorted((rootfs / "usr/share/applications").glob("*.desktop")):
+        for line in desktop_file.read_text(encoding="utf-8").splitlines():
+            if line.startswith("Exec="):
+                cmd = line.split("=", 1)[1].strip().split()[0]
+                cmd_name = pathlib.Path(cmd).name
+                if cmd_name not in available_execs:
+                    broken_desktop_entries.append(f"{desktop_file.name}:{cmd}")
+                break
+    check(not broken_desktop_entries,
+          "all desktop overlay .desktop entries resolve to valid overlay or staged executables"
+          + (f": {broken_desktop_entries}" if broken_desktop_entries else ""))
 
     bash = shell_validator()
     if bash:

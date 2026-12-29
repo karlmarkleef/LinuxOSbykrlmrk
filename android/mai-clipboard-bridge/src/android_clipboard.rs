@@ -1,7 +1,6 @@
 //! Android clipboard integration
 
 use crate::{ClipboardBridgeError, ClipboardContent};
-use std::time::SystemTime;
 
 /// Android clipboard interface
 pub struct AndroidClipboard {

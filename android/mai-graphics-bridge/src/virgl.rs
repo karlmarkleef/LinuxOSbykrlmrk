@@ -1,15 +1,7 @@
 //! VirGL module for MAI Graphics Bridge
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
-
-use super::{BufferConfig, BufferHandle, GraphicsBridgeConfig, GraphicsBridgeError};
+use tracing::info;
 
 /// VirGL Manager for virtual GPU rendering
 pub struct VirglManager {

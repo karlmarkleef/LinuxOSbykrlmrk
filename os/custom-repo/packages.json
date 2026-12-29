@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "repository_name": "marklinux-custom",
+  "arch": "x86_64",
+  "target_repo_dir": "builds/custom-repo/x86_64",
+  "signature_policy": "Required DatabaseRequired",
+  "build_status": "BLOCKED_NEEDS_NATIVE_ARCH_AND_SIGNING_KEY",
+  "signing_key_policy": {
+    "private_key_in_repo": false,
+    "private_key_in_iso": false,
+    "public_keyring_path": "os/arch-base/profiles/desktop/airootfs/usr/share/pacman/keyrings/marklinux.gpg",
+    "trusted_list_path": "os/arch-base/profiles/desktop/airootfs/usr/share/pacman/keyrings/marklinux-trusted",
+    "revoked_list_path": "os/arch-base/profiles/desktop/airootfs/usr/share/pacman/keyrings/marklinux-revoked",
+    "build_requires_non_root": true,
+    "signing_policy_doc": "os/custom-repo/SIGNING_POLICY.md"
+  },
+  "reclassified_official_extra": [
+    {
+      "name": "quickshell",
+      "repo": "extra",
+      "audited_version": "0.3.2-1",
+      "pgpsig_verified_in_db": true,
+      "note": "Verified in official Arch [extra] database; no longer requires custom AUR build."
+    },
+    {
+      "name": "songrec",
+      "repo": "extra",
+      "audited_version": "0.8.3-1",
+      "pgpsig_verified_in_db": true,
+      "note": "Verified in official Arch [extra] database; no longer requires custom AUR build."
+    },
+    {
+      "name": "gpu-screen-recorder",
+      "repo": "extra",
+      "audited_version": "6.2.3-1",
+      "pgpsig_verified_in_db": true,
+      "note": "Verified in official Arch [extra] database; no longer requires custom AUR build."
+    },
+    {
+      "name": "ttf-material-symbols-variable",
+      "repo": "extra",
+      "audited_version": "2.874-1",
+      "pgpsig_verified_in_db": true,
+      "note": "Verified in official Arch [extra] database; no longer requires custom AUR build."
+    }
+  ],
+  "packages": [
+    {
+      "name": "breeze-plus",
+      "pkgbase": "breeze-plus",
+      "source_type": "aur",
+      "aur_repo_url": "https://aur.archlinux.org/breeze-plus.git",
+      "aur_commit": "faf39cfda93ef93a4514e36674bcf5dcb80d3164",
+      "pkgver": "6.28.0",
+      "pkgrel": "1",
+      "arch": ["any"],
+      "license": ["LGPL-2.1-only"],
+      "maintainer": "tominjishi",
+      "out_of_date": null,
+      "upstream_url": "https://github.com/mjkim0727/breeze-plus",
+      "source_urls": [
+        "breeze-plus-6.28.0.tar.gz::https://github.com/mjkim0727/breeze-plus/archive/refs/tags/6.28.0.tar.gz"
+      ],
+      "checksum_type": "sha256sums",
+      "checksums": [
+        "2462371450507e224aa04404666919e16dcebc4ef120b1349f21cef316d21a73"
+      ],
+      "verified_source_sha256": {
+        "breeze-plus-6.28.0.tar.gz": "2462371450507e224aa04404666919e16dcebc4ef120b1349f21cef316d21a73"
+      },
+      "pkgbuild_sha256": "9a36a210bb06ba5ef105065be9ffae8e0fb5e1a53ee3972a442f0ded8a4e5034",
+      "aur_repo_files_sha256": {
+        ".SRCINFO": "69a80df895b8a9e315a35dc27e860800d20349b37c9433f962f09edac6fda2b3",
+        "PKGBUILD": "9a36a210bb06ba5ef105065be9ffae8e0fb5e1a53ee3972a442f0ded8a4e5034"
+      },
+      "upstream_sources_verified": true,
+      "validpgpkeys": [],
+      "install_script": null,
+      "runtime_depends": ["breeze"],
+      "makedepends": [],
+      "official_deps_verified": true,
+      "security_audit": {
+        "status": "APPROVED_FOR_PINNED_BUILD",
+        "findings": [
+          "Static icon assets only; no compiled code or install hooks.",
+          "Source tarball pinned to immutable release tag with SHA-256 verification.",
+          "Minor PKGBUILD style note: unquoted $srcdir path in cp command; build-custom-repo.sh runs in a whitespace-free isolated build dir."
+        ]
+      }
+    },
+    {
+      "name": "darkly",
+      "pkgbase": "darkly",
+      "source_type": "aur",
+      "aur_repo_url": "https://aur.archlinux.org/darkly.git",
+      "aur_commit": "077a6b42735f062784e5b4254b4dca7465dc0ee4",
+      "pkgver": "0.5.49",
+      "pkgrel": "1",
+      "arch": ["x86_64", "aarch64"],
+      "license": ["GPL-2.0-or-later"],
+      "maintainer": "DeltaCopy",
+      "out_of_date": null,
+      "upstream_url": "https://github.com/Bali10050/darkly",
+      "source_urls": [
+        "https://github.com/Bali10050/darkly/archive/refs/tags/v0.5.49.tar.gz"
+      ],
+      "checksum_type": "sha256sums",
+      "checksums": [
+        "14e4072d72fe946f4ad095a1a02411a6b0518b03ff065db17cf044553aa3fb03"
+      ],
+      "verified_source_sha256": {
+        "v0.5.49.tar.gz": "14e4072d72fe946f4ad095a1a02411a6b0518b03ff065db17cf044553aa3fb03"
+      },
+      "pkgbuild_sha256": "f469dbeb3683cfff0db228678257d3c2dd5ca928faf0cdfa965ce41f3c975872",
+      "aur_repo_files_sha256": {
+        ".SRCINFO": "10aea288d0a2ee70229c8b70568da7296fd5d723f50344d7c835f72021cb5a8f",
+        "PKGBUILD": "f469dbeb3683cfff0db228678257d3c2dd5ca928faf0cdfa965ce41f3c975872"
+      },
+      "upstream_sources_verified": true,
+      "validpgpkeys": [],
+      "install_script": null,
+      "runtime_depends": [
+        "kdecoration",
+        "qt6-declarative",
+        "kcoreaddons",
+        "kcmutils",
+        "kcolorscheme",
+        "kconfig",
+        "kguiaddons",
+        "kiconthemes",
+        "kwindowsystem",
+        "frameworkintegration",
+        "libplasma"
+      ],
+      "makedepends": ["cmake", "extra-cmake-modules"],
+      "official_deps_verified": true,
+      "security_audit": {
+        "status": "APPROVED_FOR_PINNED_BUILD",
+        "findings": [
+          "Clean CMake Qt6/KF6 source build from pinned upstream tag v0.5.49 with SHA-256 verification.",
+          "No install script; all 11 runtime dependencies and 2 build dependencies exist in official Arch [extra].",
+          "Note: pulls KDE Frameworks 6 runtime libraries (libplasma, kcmutils, kdecoration) into desktop ISO."
+        ]
+      }
+    },
+    {
+      "name": "ttf-readex-pro",
+      "pkgbase": "ttf-readex-pro",
+      "source_type": "aur",
+      "aur_repo_url": "https://aur.archlinux.org/ttf-readex-pro.git",
+      "aur_commit": "39ba0d6672e2be28c63112b6e68b36ddfa83d06f",
+      "pkgver": "1.204",
+      "pkgrel": "2",
+      "arch": ["any"],
+      "license": ["OFL-1.1-RFN"],
+      "maintainer": "xiota",
+      "out_of_date": null,
+      "upstream_url": "https://github.com/ThomasJockin/readexpro",
+      "source_urls": [
+        "readex-pro-1.204-1a5aaa4.tar.gz::https://github.com/ThomasJockin/readexpro/archive/1a5aaa4c15edb043c37113a8cddf020235917050.tar.gz"
+      ],
+      "checksum_type": "sha256sums",
+      "checksums": [
+        "128848eba1ae8fe0454f279a367f5ef0e932949e131382f7b3e26b9373c9a7e4"
+      ],
+      "verified_source_sha256": {
+        "readex-pro-1.204-1a5aaa4.tar.gz": "128848eba1ae8fe0454f279a367f5ef0e932949e131382f7b3e26b9373c9a7e4"
+      },
+      "pkgbuild_sha256": "2022600539547470b9230571e37fac0e1f907814b5ccedc7cb28a89c2bdafe3f",
+      "aur_repo_files_sha256": {
+        ".SRCINFO": "31bdd467aaf47bd81d247674a73e3ca9a1c81267bedd9937459efd48d0b3bbe5",
+        "PKGBUILD": "2022600539547470b9230571e37fac0e1f907814b5ccedc7cb28a89c2bdafe3f"
+      },
+      "upstream_sources_verified": true,
+      "validpgpkeys": [],
+      "install_script": null,
+      "runtime_depends": [],
+      "makedepends": [],
+      "official_deps_verified": true,
+      "security_audit": {
+        "status": "APPROVED_FOR_PINNED_BUILD",
+        "findings": [
+          "Explicitly referenced by desktop Quickshell config (Config.qml reading font 'Readex Pro').",
+          "Pinned to immutable upstream git commit tarball with SHA-256 verification; no install script or executable code.",
+          "Split PKGBUILD produces both ttf-readex-pro and ttf-readex-pro-variable; build script stages only declared desktop package."
+        ]
+      }
+    },
+    {
+      "name": "ttf-twemoji",
+      "pkgbase": "ttf-twemoji",
+      "source_type": "aur",
+      "aur_repo_url": "https://aur.archlinux.org/ttf-twemoji.git",
+      "aur_commit": "b250a6d51a95fac41ec21f634522ad36177938f0",
+      "pkgver": "17.0.2",
+      "pkgrel": "3",
+      "arch": ["any"],
+      "license": ["Apache-2.0", "CC-BY-4.0"],
+      "maintainer": "JoeBlakeB",
+      "out_of_date": null,
+      "upstream_url": "https://github.com/jdecked/twemoji",
+      "source_urls": [
+        "https://github.com/JoeBlakeB/ttf-twemoji-aur/releases/download/17.0.2/Twemoji-17.0.2.ttf",
+        "75-twemoji.conf",
+        "https://raw.githubusercontent.com/jdecked/twemoji/v17.0.2/LICENSE-GRAPHICS",
+        "LICENSE-BUILD::https://github.com/JoeBlakeB/ttf-twemoji-aur/blob/17.0.2/LICENSE"
+      ],
+      "checksum_type": "sha256sums",
+      "checksums": [
+        "795b1c0fb2b89e9341826aa36fdee6510edcdee2ad6226e0d386130ab0ea2910",
+        "a77a7775557efc1c17781c0fc35a0f7ec5ccd58f233573f8875032fb8575680e",
+        "SKIP",
+        "SKIP"
+      ],
+      "verified_source_sha256": {
+        "Twemoji-17.0.2.ttf": "795b1c0fb2b89e9341826aa36fdee6510edcdee2ad6226e0d386130ab0ea2910",
+        "75-twemoji.conf": "a77a7775557efc1c17781c0fc35a0f7ec5ccd58f233573f8875032fb8575680e"
+      },
+      "pkgbuild_sha256": "7855715fb124fcdbede1d3468a2fc6ed39b9dc755ad1a09c3fbac93cd9762cd7",
+      "aur_repo_files_sha256": {
+        ".SRCINFO": "f4bd0c6b3768e6b9fedd6d5e1b301599b8394ea63d68f122b2b17b7ad2309efb",
+        "75-twemoji.conf": "a77a7775557efc1c17781c0fc35a0f7ec5ccd58f233573f8875032fb8575680e",
+        "PKGBUILD": "7855715fb124fcdbede1d3468a2fc6ed39b9dc755ad1a09c3fbac93cd9762cd7",
+        "ttf-twemoji.install": "eabbc8bba1897d87a1a803dd4fc1159320779ad64f43dc8cc31ec5b47cd6b401"
+      },
+      "upstream_sources_verified": true,
+      "validpgpkeys": [],
+      "install_script": "ttf-twemoji.install",
+      "runtime_depends": [],
+      "makedepends": [],
+      "official_deps_verified": true,
+      "security_audit": {
+        "status": "APPROVED_WITH_CAVEATS",
+        "findings": [
+          "Downloads a prebuilt binary TTF from the AUR maintainer's GitHub release rather than compiling from jdecked/twemoji SVG sources (mitigated by pinned SHA-256 on Twemoji-17.0.2.ttf and 75-twemoji.conf).",
+          "Uses SKIP checksums on two remote LICENSE files (LICENSE-BUILD fetches a GitHub HTML blob page rather than raw text).",
+          "Install script ttf-twemoji.install audited: contains only informational echo statements in post_install/post_remove/post_upgrade; performs no filesystem or privilege changes.",
+          "Optional reduction candidate: official Arch [extra] noto-fonts-emoji is already included in desktop.x86_64."
+        ]
+      }
+    },
+    {
+      "name": "wlogout",
+      "pkgbase": "wlogout",
+      "source_type": "aur",
+      "aur_repo_url": "https://aur.archlinux.org/wlogout.git",
+      "aur_commit": "9904ef2a49026b70e5288965423ee503c95f09cd",
+      "pkgver": "1.2.2",
+      "pkgrel": "0",
+      "arch": ["x86_64"],
+      "license": ["MIT"],
+      "maintainer": "ArtsyMacaw",
+      "out_of_date": null,
+      "upstream_url": "https://github.com/ArtsyMacaw/wlogout",
+      "source_urls": [
+        "wlogout-1.2.2.tar.gz::https://github.com/ArtsyMacaw/wlogout/releases/download/1.2.2/wlogout.tar.gz",
+        "wlogout-1.2.2.tar.gz.sig::https://github.com/ArtsyMacaw/wlogout/releases/download/1.2.2/wlogout.tar.gz.sig"
+      ],
+      "checksum_type": "md5sums",
+      "checksums": [
+        "2d129a847cdf9aa212b834f690f86e4a",
+        "SKIP"
+      ],
+      "verified_source_sha256": {
+        "wlogout-1.2.2.tar.gz": "70742b32479ae34ed544ce1fe5b6d92845857d4c4dfe55fccd4eb993f0dd0d9e",
+        "wlogout-1.2.2.tar.gz.sig": "618dae73ec41372f5620d29c26a6d0c572eaaacafb9a1086251ce66c6ba157e2"
+      },
+      "pkgbuild_sha256": "f8023725102061a72f9c07e240eb924f68d0c9297040204433518372805afdad",
+      "aur_repo_files_sha256": {
+        ".SRCINFO": "46b1b738a9252276ebb475b02c5cef14ea4ba0488123bf5c4c69f0231b155773",
+        "PKGBUILD": "f8023725102061a72f9c07e240eb924f68d0c9297040204433518372805afdad"
+      },
+      "upstream_sources_verified": true,
+      "upstream_pgp_verified": true,
+      "upstream_pgp_signer": "Haden Collins <collinshaden@gmail.com>",
+      "validpgpkeys": [
+        "F4FDB18A9937358364B276E9E25D679AF73C6D2F"
+      ],
+      "install_script": null,
+      "runtime_depends": ["gtk3", "gobject-introspection", "gtk-layer-shell"],
+      "makedepends": ["meson", "git", "scdoc"],
+      "official_deps_verified": true,
+      "security_audit": {
+        "status": "APPROVED_WITH_CAVEATS",
+        "findings": [
+          "PKGBUILD uses weak md5sums instead of sha256sums; mitigated by mandatory upstream GPG detached signature verification (wlogout.tar.gz.sig with validpgpkeys F4FDB18A9937358364B276E9E25D679AF73C6D2F) — never pass --skippgpcheck.",
+          "Clean Meson/Ninja C build; no install script; all 3 runtime and 3 build dependencies verified in official Arch [extra]."
+        ]
+      }
+    }
+  ]
+}

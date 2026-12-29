@@ -1,29 +1,42 @@
 //! AUR (Arch User Repository) backend for MAI Package Manager
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
-use super::{
-    Architecture, InstallProgress, InstallRequest, InstallStatus, PackageInfo, PackageManagerError,
-    PackageManagerResult, PackageSource, RemoveRequest, SearchQuery, SearchResult,
-};
+use reqwest;
+
+fn validate_aur_package_name(pkg_name: &str) -> Result<(), anyhow::Error> {
+    if pkg_name.is_empty()
+        || pkg_name.len() > 128
+        || pkg_name.starts_with('-')
+        || pkg_name.starts_with('.')
+        || pkg_name.contains("..")
+        || !pkg_name.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'@' | b'.' | b'_' | b'+' | b'-')
+        })
+    {
+        return Err(anyhow::anyhow!("invalid Arch package name: {pkg_name}"));
+    }
+    Ok(())
+}
 
 /// AUR (Arch User Repository) backend for package management
 pub struct AurBackend {
     cache_dir: PathBuf,
     build_dir: PathBuf,
+    // Retained for future makepkg/GPG/parallelism wiring without changing the backend struct layout.
+    #[allow(dead_code)]
     makepkg_config: String,
+    #[allow(dead_code)]
     gpg_key: Option<String>,
+    #[allow(dead_code)]
     verify_signatures: bool,
+    #[allow(dead_code)]
     parallel_jobs: usize,
 }
 
@@ -125,6 +138,7 @@ impl AurBackend {
         pkg_name: &str,
         progress_tx: tokio::sync::mpsc::Sender<super::InstallProgress>,
     ) -> Result<super::PackageInfo, anyhow::Error> {
+        validate_aur_package_name(pkg_name)?;
         let mut progress = super::InstallProgress {
             package_id: pkg_name.to_string(),
             status: super::InstallStatus::Downloading,
@@ -152,7 +166,7 @@ impl AurBackend {
         // Clone the AUR repository
         let repo_url = format!("https://aur.archlinux.org/{}.git", pkg_name);
         let output = tokio::process::Command::new("git")
-            .args(["clone", "--depth", "1", &repo_url, pkg_name])
+            .args(["clone", "--depth", "1", "--", &repo_url, pkg_name])
             .current_dir(&self.build_dir)
             .output()
             .await?;
@@ -184,7 +198,11 @@ impl AurBackend {
         let mut pkg_file = None;
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path.extension().map_or(false, |ext| ext == "pkg.tar.zst") {
+            if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".pkg.tar.zst"))
+            {
                 pkg_file = Some(path);
                 break;
             }
@@ -194,7 +212,8 @@ impl AurBackend {
 
         // Install with pacman
         let output = tokio::process::Command::new("sudo")
-            .args(["pacman", "-U", "--noconfirm", pkg_file.to_str().unwrap()])
+            .args(["pacman", "-U", "--noconfirm", "--"])
+            .arg(&pkg_file)
             .output()
             .await?;
 
@@ -214,8 +233,9 @@ impl AurBackend {
 
     /// Remove package
     pub async fn remove(&self, pkg_name: &str) -> Result<(), anyhow::Error> {
+        validate_aur_package_name(pkg_name)?;
         let output = tokio::process::Command::new("sudo")
-            .args(["pacman", "-Rns", "--noconfirm", pkg_name])
+            .args(["pacman", "-Rns", "--noconfirm", "--", pkg_name])
             .output()
             .await?;
 
@@ -255,7 +275,7 @@ impl AurBackend {
             id: pkg.name.clone(),
             name: pkg.name.clone(),
             version: pkg.version.clone(),
-            version_code: pkg.version.parse().unwrap_or(1),
+            version_code: None,
             description: pkg.description.clone(),
             summary: pkg.description.clone(),
             icon_url: None,
@@ -272,9 +292,10 @@ impl AurBackend {
             update_available: false,
             latest_version: None,
             architecture: super::Architecture::X86_64,
-            min_sdk_version: 0,
-            target_sdk_version: 0,
-            permissions: Vec::new(),
+            min_sdk_version: None,
+            target_sdk_version: None,
+            permissions: None,
+            android_metadata: None,
             features: Vec::new(),
             screenshots: Vec::new(),
             rating: None,
@@ -290,15 +311,16 @@ impl AurBackend {
     }
 
     async fn is_installed(&self, pkg_name: &str) -> Result<bool, anyhow::Error> {
+        validate_aur_package_name(pkg_name)?;
         let output = tokio::process::Command::new("pacman")
-            .args(["-Q", pkg_name])
+            .args(["-Q", "--", pkg_name])
             .output()
             .await?;
 
         Ok(output.status.success())
     }
 
-    async fn pkg_size(pkg: &AurPackageInfo) -> Result<u64, anyhow::Error> {
+    async fn pkg_size(_pkg: &AurPackageInfo) -> Result<u64, anyhow::Error> {
         // Estimate package size
         Ok(0)
     }
@@ -353,6 +375,7 @@ impl From<AurSearchResult> for AurPackage {
 
 /// AUR search response
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct AurSearchResponse {
     results: Vec<AurSearchResult>,
     version: u32,
@@ -361,6 +384,7 @@ struct AurSearchResponse {
 }
 
 #[derive(Debug, Deserialize)]
+#[allow(dead_code)]
 struct AurSearchResult {
     name: String,
     version: String,
@@ -383,6 +407,7 @@ struct AurSearchResult {
 
 /// AUR package info response
 #[derive(Debug, Deserialize, Clone)]
+#[allow(dead_code)]
 struct AurInfoResponse {
     results: Vec<AurInfoResult>,
     version: u32,
@@ -392,6 +417,7 @@ struct AurInfoResponse {
 
 /// AUR package info result
 #[derive(Debug, Deserialize, Clone)]
+#[allow(dead_code)]
 struct AurInfoResult {
     name: String,
     version: String,
@@ -457,4 +483,22 @@ pub struct AurPackageInfo {
     pub provides: Vec<String>,
     pub conflicts: Vec<String>,
     pub replaces: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aur_package_name_validation_rejects_traversal_and_flags() {
+        assert!(validate_aur_package_name("waydroid").is_ok());
+        assert!(validate_aur_package_name("lib32-mesa-git").is_ok());
+        assert!(validate_aur_package_name("g++").is_ok());
+        for bad in ["", "../escape", "a/b", "-flag", ".hidden", "BadCase"] {
+            assert!(
+                validate_aur_package_name(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
 }

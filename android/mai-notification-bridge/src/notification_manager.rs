@@ -1,16 +1,13 @@
 //! Notification manager for MAI Notification Bridge
 
-use crate::{
-    AndroidNotification, NotificationBridgeError, NotificationConfig, NotificationPriority,
-    Visibility,
-};
+use crate::{AndroidNotification, NotificationBridgeError, NotificationConfig};
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info};
 
 /// Notification manager
 pub struct NotificationManager {

@@ -33,9 +33,9 @@ use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tokio::process::Command;
-use tokio::sync::RwLock as TokioRwLock;
+use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -108,7 +108,9 @@ impl AppProcessInfo {
 /// Process state tracked by the runtime (distinct from mai-core's AppState;
 /// this tracks the OS-level process).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Default)]
 pub enum AppProcessState {
+    #[default]
     Stopped,
     Starting,
     Running,
@@ -116,11 +118,6 @@ pub enum AppProcessState {
     Crashed,
 }
 
-impl Default for AppProcessState {
-    fn default() -> Self {
-        AppProcessState::Stopped
-    }
-}
 
 /// An audio route for an application (PipeWire stream).
 #[derive(Debug, Clone)]
@@ -155,8 +152,16 @@ pub struct AndroidRuntime {
     input_handler: Option<Arc<AndroidInputHandler>>,
     event_translator: Arc<EventTranslator>,
     apps: Arc<TokioRwLock<HashMap<AppId, AppProcessInfo>>>,
+    /// Serialize process lifecycle commands to prevent duplicate launch/stop races.
+    lifecycle_lock: TokioMutex<()>,
     /// Monotonic counter for reserving per-app graphics surface IDs.
     next_graphics_surface_id: std::sync::atomic::AtomicU64,
+}
+
+impl Default for AndroidRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AndroidRuntime {
@@ -176,6 +181,7 @@ impl AndroidRuntime {
             input_handler: None,
             event_translator: Arc::new(EventTranslator::new(InputConfig::default())),
             apps: Arc::new(TokioRwLock::new(HashMap::new())),
+            lifecycle_lock: TokioMutex::new(()),
             next_graphics_surface_id: std::sync::atomic::AtomicU64::new(1),
         }
     }
@@ -315,6 +321,7 @@ impl AndroidRuntime {
     /// Uses `am start <package>/<activity>` via `lxc-attach`. Creates a PipeWire
     /// playback stream and associates the uinput device with the app.
     async fn launch_app_inner(&self, app_id: &AppId) -> MaiResult<u32> {
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
         let _container = self.container_manager.as_ref().ok_or_else(|| {
             MaiError::ResourceUnavailable("Android container not available".to_string())
         })?;
@@ -333,29 +340,62 @@ impl AndroidRuntime {
         let activity = app_id.activity_name();
 
         // Start the activity inside the container.
-        let output = Command::new("lxc-attach")
-            .args([
-                "-n",
-                container_name,
-                "--",
-                "am",
-                "start",
-                "-n",
-                &format!("{package}/{activity}"),
-            ])
-            .output()
+        let component = format!("{package}/{activity}");
+        let output = match self
+            .run_lxc_command(container_name, &["am", "start", "-W", "-n", &component])
             .await
-            .map_err(|e| MaiError::ProcessLaunchFailed(e.to_string()))?;
+        {
+            Ok(output) => output,
+            Err(error) => {
+                let _ = self
+                    .run_lxc_command(container_name, &["am", "force-stop", package])
+                    .await;
+                return Err(MaiError::ProcessLaunchFailed(error.to_string()));
+            }
+        };
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let _ = self
+                .run_lxc_command(container_name, &["am", "force-stop", package])
+                .await;
             return Err(MaiError::ProcessLaunchFailed(format!(
                 "am start failed: {stderr}"
             )));
         }
 
-        // Parse PID from output (best effort; am start prints the PID).
-        let pid = parse_pid_from_am_output(&output.stdout);
+        let start_result = String::from_utf8_lossy(&output.stdout);
+        if !start_result.lines().any(|line| line.trim() == "Status: ok") {
+            let _ = self
+                .run_lxc_command(container_name, &["am", "force-stop", package])
+                .await;
+            return Err(MaiError::ProcessLaunchFailed(format!(
+                "am start did not confirm successful activity start: {}",
+                start_result.trim()
+            )));
+        }
+
+        // `am start` success confirms request handling, not a running process.
+        // Require an Android-side PID query before registering the app as running.
+        let pid = match self.wait_for_process_pid(container_name, package).await {
+            Ok(Some(pid)) => pid,
+            Ok(None) => {
+                // Best-effort cleanup if the activity request was accepted but no
+                // process appeared. Preserve the original confirmation failure.
+                let _ = self
+                    .run_lxc_command(container_name, &["am", "force-stop", package])
+                    .await;
+                return Err(MaiError::ProcessLaunchFailed(format!(
+                    "Android reported activity start but no process was confirmed for {package}"
+                )));
+            }
+            Err(error) => {
+                let _ = self
+                    .run_lxc_command(container_name, &["am", "force-stop", package])
+                    .await;
+                return Err(error);
+            }
+        };
 
         // Create PipeWire audio stream for the app.
         // Uses AndroidAudio when available (provides per-app stream type
@@ -386,7 +426,7 @@ impl AndroidRuntime {
                 period_size: 1024,
             };
             match backend
-                .open_stream(format.clone(), DeviceDirection::Output, None)
+                .open_stream(format, DeviceDirection::Output, None)
                 .await
             {
                 Ok(stream) => Some(AudioRoute {
@@ -411,7 +451,8 @@ impl AndroidRuntime {
             None
         };
 
-        // Create a per-app Wayland window.
+        // Allocate a host-side window record when configured. This is not proof
+        // that Android supplied a surface or that any frame reached Hyprland.
         let window_id = if let Some(bridge) = &self.window_bridge {
             match bridge
                 .create_app_window(
@@ -446,7 +487,7 @@ impl AndroidRuntime {
 
         let info = AppProcessInfo {
             app_id: app_id.clone(),
-            pid,
+            pid: Some(pid),
             state: AppProcessState::Running,
             window_id,
             audio_route,
@@ -458,13 +499,13 @@ impl AndroidRuntime {
 
         self.apps.write().await.insert(app_id.clone(), info);
 
-        let pid_val = pid.unwrap_or(0);
-        info!("Launched Android app {} (pid={})", app_id, pid_val);
-        Ok(pid_val)
+        info!("Launched Android app {} (pid={})", app_id, pid);
+        Ok(pid)
     }
 
     /// Stop an Android application.
     async fn stop_app_inner(&self, app_id: &AppId) -> MaiResult<()> {
+        let _lifecycle_guard = self.lifecycle_lock.lock().await;
         // Snapshot registration + state under a short-lived read lock (never held
         // across an await point).
         let (package, audio_route, window_id, graphics_surface_id) = {
@@ -472,13 +513,16 @@ impl AndroidRuntime {
             let info = apps
                 .get(app_id)
                 .ok_or_else(|| MaiError::AppNotFound(app_id.0.clone()))?;
-            if info.state != AppProcessState::Running {
+            if !matches!(
+                info.state,
+                AppProcessState::Running | AppProcessState::Crashed | AppProcessState::Stopping
+            ) {
                 return Err(MaiError::AppNotRunning(app_id.0.clone()));
             }
             (
                 app_id.package_name(),
                 info.audio_route.clone(),
-                info.window_id.clone(),
+                info.window_id,
                 info.graphics_surface_id,
             )
         };
@@ -489,17 +533,34 @@ impl AndroidRuntime {
             .ok_or_else(|| MaiError::ResourceUnavailable("container name not set".to_string()))?;
 
         // Stop the activity inside the container.
-        let output = Command::new("lxc-attach")
-            .args(["-n", container_name, "--", "am", "force-stop", package])
-            .output()
+        {
+            let mut apps = self.apps.write().await;
+            if let Some(info) = apps.get_mut(app_id) {
+                info.state = AppProcessState::Stopping;
+            }
+        }
+
+        let output = match self
+            .run_lxc_command(container_name, &["am", "force-stop", package])
             .await
-            .map_err(|e| MaiError::ProcessStopFailed(e.to_string()))?;
+        {
+            Ok(output) => output,
+            Err(error) => return Err(MaiError::ProcessStopFailed(error.to_string())),
+        };
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(MaiError::ProcessStopFailed(format!(
                 "am force-stop failed: {stderr}"
             )));
+        }
+
+        if let Err(error) = self.wait_for_process_exit(container_name, package).await {
+            if matches!(&error, MaiError::ProcessStillRunning(_)) {
+                self.mark_app_runtime_state(app_id, AppProcessState::Running)
+                    .await;
+            }
+            return Err(error);
         }
 
         // Close audio stream (outside lock).
@@ -516,29 +577,27 @@ impl AndroidRuntime {
                         app_id
                     );
                 }
-            } else if let Some(backend) = &self.audio_backend {
-                if let Err(e) = backend.close_stream(route.stream_id).await {
+            } else if let Some(backend) = &self.audio_backend
+                && let Err(e) = backend.close_stream(route.stream_id).await {
                     warn!("failed to close audio stream for {}: {e}", app_id);
                 }
-            }
         }
 
         // Close window (outside lock).
-        if let Some(window_id) = window_id {
-            if let Some(bridge) = &self.window_bridge {
+        if let Some(window_id) = window_id
+            && let Some(bridge) = &self.window_bridge {
                 let bridge_wid = mai_window_bridge::WindowId(window_id.0);
                 if let Err(e) = bridge.close_window(bridge_wid).await {
                     warn!("failed to close window for {}: {e}", app_id);
                 }
             }
-        }
 
         // Tear down the app's DMA-BUF Wayland surface (outside lock). This
         // sends wl_buffer/wl_surface destroy requests and flushes them. A
         // reserved surface ID without a created surface is normal when the app
         // never produced a buffer.
-        if let Some(surface_id) = graphics_surface_id {
-            if let Some(service) = &self.graphics_service {
+        if let Some(surface_id) = graphics_surface_id
+            && let Some(service) = &self.graphics_service {
                 if service.has_surface(surface_id).await {
                     if let Err(e) = service.destroy_surface(surface_id).await {
                         warn!("failed to destroy graphics surface for {}: {e}", app_id);
@@ -550,7 +609,6 @@ impl AndroidRuntime {
                     );
                 }
             }
-        }
 
         // Update state under write lock.
         let mut apps = self.apps.write().await;
@@ -571,22 +629,22 @@ impl AndroidRuntime {
 
     /// Pause an Android application.
     async fn pause_app_inner(&self, app_id: &AppId) -> MaiResult<()> {
-        let mut apps = self.apps.write().await;
-        let info = apps
-            .get_mut(app_id)
-            .ok_or_else(|| MaiError::AppNotFound(app_id.0.clone()))?;
-        info.state = AppProcessState::Stopping;
-        Ok(())
+        if !self.apps.read().await.contains_key(app_id) {
+            return Err(MaiError::AppNotFound(app_id.0.clone()));
+        }
+        Err(MaiError::UnsupportedOperation(
+            "Android process pause is not implemented; no state was changed".into(),
+        ))
     }
 
     /// Resume an Android application.
     async fn resume_app_inner(&self, app_id: &AppId) -> MaiResult<()> {
-        let mut apps = self.apps.write().await;
-        let info = apps
-            .get_mut(app_id)
-            .ok_or_else(|| MaiError::AppNotFound(app_id.0.clone()))?;
-        info.state = AppProcessState::Running;
-        Ok(())
+        if !self.apps.read().await.contains_key(app_id) {
+            return Err(MaiError::AppNotFound(app_id.0.clone()));
+        }
+        Err(MaiError::UnsupportedOperation(
+            "Android process resume is not implemented; no state was changed".into(),
+        ))
     }
 
     /// Get the PID of a running application.
@@ -596,6 +654,95 @@ impl AndroidRuntime {
             .get(app_id)
             .ok_or_else(|| MaiError::AppNotFound(app_id.0.clone()))?;
         Ok(info.pid)
+    }
+}
+
+impl AndroidRuntime {
+    async fn run_lxc_command(
+        &self,
+        container_name: &str,
+        args: &[&str],
+    ) -> MaiResult<std::process::Output> {
+        let mut command = Command::new("lxc-attach");
+        command
+            .kill_on_drop(true)
+            .args(["-n", container_name, "--"])
+            .args(args);
+        tokio::time::timeout(Duration::from_secs(15), command.output())
+            .await
+            .map_err(|_| MaiError::ResourceUnavailable("lxc-attach command timed out".into()))?
+            .map_err(|error| MaiError::ResourceUnavailable(error.to_string()))
+    }
+
+    async fn query_process_pid(
+        &self,
+        container_name: &str,
+        package: &str,
+    ) -> MaiResult<Option<u32>> {
+        let output = self
+            .run_lxc_command(container_name, &["pidof", "-s", package])
+            .await?;
+        if output.status.success() {
+            let pid = parse_pidof_output(&output.stdout).ok_or_else(|| {
+                MaiError::ResourceUnavailable("pidof returned no valid PID".into())
+            })?;
+            return Ok(Some(pid));
+        }
+        if output.stdout.iter().all(u8::is_ascii_whitespace)
+            && output.stderr.iter().all(u8::is_ascii_whitespace)
+        {
+            return Ok(None);
+        }
+        Err(MaiError::ResourceUnavailable(format!(
+            "pidof failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+
+    async fn wait_for_process_pid(
+        &self,
+        container_name: &str,
+        package: &str,
+    ) -> MaiResult<Option<u32>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..15 {
+                if let Some(pid) = self.query_process_pid(container_name, package).await? {
+                    return Ok(Some(pid));
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Ok(None)
+        })
+        .await
+        .map_err(|_| {
+            MaiError::ResourceUnavailable("Android process confirmation timed out".into())
+        })?
+    }
+
+    async fn wait_for_process_exit(&self, container_name: &str, package: &str) -> MaiResult<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for _ in 0..15 {
+                match self.query_process_pid(container_name, package).await? {
+                    None => return Ok(()),
+                    Some(_pid) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+            Err(MaiError::ProcessStillRunning(format!(
+                "Android process {package} is still running after force-stop"
+            )))
+        })
+        .await
+        .map_err(|_| {
+            MaiError::ResourceUnavailable("Android process stop confirmation timed out".into())
+        })?
+    }
+
+    async fn mark_app_runtime_state(&self, app_id: &AppId, state: AppProcessState) {
+        if let Some(info) = self.apps.write().await.get_mut(app_id) {
+            info.state = state;
+        }
     }
 }
 
@@ -623,22 +770,12 @@ impl AndroidRuntimeDriver for AndroidRuntime {
     }
 }
 
-/// Parse a PID from `am start` output (best effort).
-fn parse_pid_from_am_output(output: &[u8]) -> Option<u32> {
-    let text = String::from_utf8_lossy(output);
-    for line in text.lines() {
-        if line.contains("pid=") || line.contains("PID") {
-            for token in line.split_whitespace() {
-                if token.starts_with("pid=") {
-                    let val = token.trim_start_matches("pid=");
-                    if let Ok(pid) = val.parse::<u32>() {
-                        return Some(pid);
-                    }
-                }
-            }
-        }
-    }
-    None
+/// Parse the positive process ID reported by Android's `pidof` command.
+fn parse_pidof_output(output: &[u8]) -> Option<u32> {
+    String::from_utf8_lossy(output)
+        .split_whitespace()
+        .find_map(|token| token.parse::<u32>().ok())
+        .filter(|pid| *pid > 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -687,15 +824,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_pid_from_am_output_works() {
-        let output = b"Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] comp={com.example.app/.MainActivity} pid=1234 }\n";
-        assert_eq!(parse_pid_from_am_output(output), Some(1234));
-    }
-
-    #[test]
-    fn parse_pid_from_am_output_missing() {
-        let output = b"Error: activity not found\n";
-        assert_eq!(parse_pid_from_am_output(output), None);
+    fn parse_pidof_output_requires_positive_pid() {
+        assert_eq!(parse_pidof_output(b"1234\n"), Some(1234));
+        assert_eq!(parse_pidof_output(b"0\n"), None);
+        assert_eq!(parse_pidof_output(b""), None);
     }
 
     #[tokio::test]
@@ -729,6 +861,24 @@ mod tests {
             matches!(err, MaiError::AppNotFound(_)),
             "expected AppNotFound, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn pause_and_resume_are_explicitly_unsupported_without_state_mutation() {
+        let rt = AndroidRuntime::new();
+        let id = AppId::new("com.example.app".to_string(), "MainActivity".to_string());
+        let mut info = AppProcessInfo::new(id.clone());
+        info.state = AppProcessState::Running;
+        info.pid = Some(1234);
+        rt.apps.write().await.insert(id.clone(), info);
+
+        let pause = rt.pause_app_inner(&id).await.unwrap_err();
+        assert!(matches!(pause, MaiError::UnsupportedOperation(_)));
+        assert_eq!(rt.apps.read().await[&id].state, AppProcessState::Running);
+
+        let resume = rt.resume_app_inner(&id).await.unwrap_err();
+        assert!(matches!(resume, MaiError::UnsupportedOperation(_)));
+        assert_eq!(rt.apps.read().await[&id].state, AppProcessState::Running);
     }
 
     #[test]

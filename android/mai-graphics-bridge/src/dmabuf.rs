@@ -3,12 +3,8 @@
 //! This module provides DMA-BUF buffer sharing functionality using the real DRM/GBM backend.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 /// DMA-BUF Manager for buffer sharing
@@ -34,7 +30,7 @@ impl DmabufManager {
     pub async fn initialize(&self) -> Result<(), super::GraphicsBridgeError> {
         info!("Initializing DMA-BUF manager");
 
-        if let Some(backend) = &self.backend {
+        if let Some(_backend) = &self.backend {
             info!("DMA-BUF backend ready");
         } else {
             warn!("No DMA-BUF backend available; allocation/import will be rejected");

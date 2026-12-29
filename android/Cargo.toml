@@ -2,16 +2,9 @@
 resolver = "2"
 members = [
     "mai-core",
-    "mai-window-bridge",
-    "mai-input-bridge",
-    "mai-graphics-bridge",
-    "mai-clipboard-bridge",
-    "mai-notification-bridge",
-    "mai-audio-bridge",
-    "mai-android-runtime",
     "mai-package-manager",
     "mai-security-manager",
-    "mai-android-platform",
+    "mai-waydroid-adapter",
     "apk-installer",
 ]
 
@@ -37,34 +30,28 @@ nix = { version = "0.28", features = ["fs", "process"] }
 libc = "0.2"
 libloading = "0.8"
 
-# Wayland
-wayland-client = { version = "0.30" }
-wayland-protocols = { version = "0.30", features = ["unstable", "client"] }
-wayland-backend = "0.3"
-smithay-client-toolkit = "0.15"
-
-# MAI Window Bridge
-mai-window-bridge = { path = "mai-window-bridge" }
-mai-graphics-bridge = { path = "mai-graphics-bridge" }
 mai-core = { path = "mai-core" }
-mai-input-bridge = { path = "mai-input-bridge" }
-mai-audio-bridge = { path = "mai-audio-bridge" }
-mai-android-platform = { path = "mai-android-platform" }
+mai-waydroid-adapter = { path = "mai-waydroid-adapter" }
 
 # Android
 android-system-properties = { version = "0.1", package = "android_system_properties" }
-
-# Graphics
-ash = { version = "0.37", features = ["libloading"] }
-gbm = "0.11"
-drm = "0.1"
-egl = { version = "6", package = "khronos-egl" }
-# gles = { version = "6", package = "khronos-gles" }  # not available on crates.io
 
 # Testing
 #[workspace.dev-dependencies]
 tempfile = "3"
 pretty_assertions = "1"
+
+# APK inspection
+flate2 = "1"
+zip = "0.6"
+zstd = "0.13"
+sha1 = "0.10"
+
+# APK signature verification (all present in the offline Cargo cache)
+sha2 = "0.10"
+ring = "0.17"
+rustls-webpki = { version = "0.103", features = ["ring"] }
+rustls-pki-types = "1"
 
 [profile.release]
 lto = true

@@ -1,0 +1,228 @@
+{
+  "schema_version": 1,
+  "project": "Mark Linux / LEOS MAI Full-Scale Rebuild",
+  "version": "0.0.3_dev",
+  "build_id": "021226_11911",
+  "baseline_head": "9718e29918c74126348dea7b0d939dce3a088e07",
+  "departments_total": 24,
+  "waves": [
+    {
+      "wave_id": "W1",
+      "phase": "Phase 0",
+      "description": "Repository baseline, forensic failure analysis, and 24-department task decomposition",
+      "max_parallel_workers": 4
+    },
+    {
+      "wave_id": "W2",
+      "phase": "Phase 1 + Phase 2 + Phase 5 Host Security",
+      "description": "Parallel implementation across 4 strictly disjoint code ownership boundaries",
+      "max_parallel_workers": 4
+    },
+    {
+      "wave_id": "W3",
+      "phase": "Phase 1 + Phase 2 Build & Cross-Review",
+      "description": "Offline Rust 1.89.0 candidate build, full Rust/Python verification, and independent security cross-review",
+      "max_parallel_workers": 2
+    },
+    {
+      "wave_id": "W4",
+      "phase": "Phase 1 + Phase 2 ISO Integration",
+      "description": "Candidate Desktop ISO build in Arch ext4 environment and deep static EROFS verification",
+      "max_parallel_workers": 1
+    },
+    {
+      "wave_id": "W5",
+      "phase": "Phase 1 + Phase 2 + Phase 3 + Phase 4 Live Validation",
+      "description": "Isolated QEMU live boot, MAI end-to-end APK lifecycle, Hyprland/clipboard/audio/input, Binder stress, cgroup memory/PSI, HAL audit, and multi-APK compatibility matrix",
+      "max_parallel_workers": 1
+    },
+    {
+      "wave_id": "W6",
+      "phase": "Phase 3 + Phase 4 + Phase 5 Documentation & Final Regression",
+      "description": "AOSP/HAL architecture spec, compatibility/CDD/CTS/GMS audit, Verified Boot/TPM/certification spec, full regression, frozen manifest verification, and master engineering report",
+      "max_parallel_workers": 2
+    }
+  ],
+  "tasks": [
+    {
+      "id": "T0-01",
+      "phase": "Phase 0",
+      "wave": "W1",
+      "departments": [1, 2, 13, 14],
+      "title": "Audit MAI Rust workspace, Waydroid adapter, APK verifier, and desktop scripts",
+      "depends_on": [],
+      "owner_role": "Architecture and MAI Source Auditor",
+      "status": "completed"
+    },
+    {
+      "id": "T0-02",
+      "phase": "Phase 0",
+      "wave": "W1",
+      "departments": [3, 5, 7, 8],
+      "title": "Audit LXC containment, BinderFS mount shadowing, cgroup v2 memory/PSI, and IPC boundaries",
+      "depends_on": [],
+      "owner_role": "LXC Binder and Memory Auditor",
+      "status": "completed"
+    },
+    {
+      "id": "T0-03",
+      "phase": "Phase 0",
+      "wave": "W1",
+      "departments": [6, 9, 10, 11, 12],
+      "title": "Audit GPU acceleration/SwiftShader path, Wayland/Hyprland, audio, clipboard, and AOSP/HAL baseline",
+      "depends_on": [],
+      "owner_role": "GPU AOSP and HAL Researcher",
+      "status": "completed"
+    },
+    {
+      "id": "T0-04",
+      "phase": "Phase 0",
+      "wave": "W1",
+      "departments": [15, 16, 17, 18, 24],
+      "title": "Audit seccomp/sandbox/rollback security, Verified Boot/TPM readiness, CDD/CTS/GMS legal boundaries",
+      "depends_on": [],
+      "owner_role": "Security Attestation and CTS Auditor",
+      "status": "completed"
+    },
+    {
+      "id": "T0-05",
+      "phase": "Phase 0",
+      "wave": "W1",
+      "departments": [19, 20, 21, 22, 23],
+      "title": "Publish Phase 0 forensic catalog, architecture recovery plan, and 24-department dependency graph",
+      "depends_on": ["T0-01", "T0-02", "T0-03", "T0-04"],
+      "owner_role": "Antigravity Lead",
+      "status": "completed"
+    },
+    {
+      "id": "T1-01",
+      "phase": "Phase 1",
+      "wave": "W2",
+      "departments": [14, 15],
+      "title": "Implement pure-Rust ASN.1 DER X.509 v1/v2/v3 parser and ring signature verification in apk-installer (zero Cargo.lock diff)",
+      "depends_on": ["T0-05"],
+      "owner_role": "APK Signature and Verifier Engineer",
+      "owned_paths": ["android/apk-installer/"],
+      "status": "pending"
+    },
+    {
+      "id": "T1-02",
+      "phase": "Phase 1",
+      "wave": "W2",
+      "departments": [1, 2, 13, 21],
+      "title": "Implement least-privilege Waydroid broker client, live readiness probes, safe session ownership, app launch verification, batch registry sync, and systemd READY=1 in mai-core/mai-waydroid-adapter/mai-package-manager",
+      "depends_on": ["T0-05"],
+      "owner_role": "MAI Service and Waydroid Adapter Engineer",
+      "owned_paths": ["android/mai-core/", "android/mai-waydroid-adapter/", "android/mai-package-manager/"],
+      "status": "pending"
+    },
+    {
+      "id": "T2-01",
+      "phase": "Phase 2",
+      "wave": "W2",
+      "departments": [15, 16, 24],
+      "title": "Fix mai-security-manager seccomp syscall table and permissions hardening, mai-audio-bridge alignment UB, and mark-rollback-orchestrator authorization enforcement",
+      "depends_on": ["T0-05"],
+      "owner_role": "Security Sandbox and Rollback Engineer",
+      "owned_paths": ["android/mai-security-manager/", "android/mai-audio-bridge/", "core/mark-rollback-orchestrator/"],
+      "status": "pending"
+    },
+    {
+      "id": "T2-02",
+      "phase": "Phase 1 + Phase 2 + Phase 5",
+      "wave": "W2",
+      "departments": [3, 4, 5, 6, 7, 8, 12, 17],
+      "title": "Deploy root allowlist mark-waydroid-brokerd, single-mount BinderFS pre-allocator, waydroid-container cgroup/ordering drop-in, GPU auto-config, pure-Python Wayland pyclip bridge, sleep hook, image SHA-256 verifier, Hyprland/mark-apk/review-install fixes, and installer preservation",
+      "depends_on": ["T0-05"],
+      "owner_role": "Desktop Runtime Broker and System Integration Engineer",
+      "owned_paths": [
+        "os/arch-base/profiles/desktop/airootfs/",
+        "os/arch-base/profiles/desktop/profiledef.sh",
+        "scripts/build/verify-desktop-iso-deep.sh",
+        "android/package-manager/mark-apk",
+        "tests/test_mai_broker_and_runtime.py"
+      ],
+      "status": "pending"
+    },
+    {
+      "id": "T2-07",
+      "phase": "Phase 1 + Phase 2",
+      "wave": "W3",
+      "departments": [22, 23],
+      "title": "Build candidate mai-package-service binary offline (Rust 1.89.0) and run complete Rust + Python test suites",
+      "depends_on": ["T1-01", "T1-02", "T2-01", "T2-02"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    },
+    {
+      "id": "T2-08",
+      "phase": "Phase 2",
+      "wave": "W3",
+      "departments": [15, 16, 22],
+      "title": "Independent security and regression cross-review of all Wave 2 diffs (privilege boundaries, seccomp, X.509 DER, rollback auth, frozen manifests)",
+      "depends_on": ["T2-07"],
+      "owner_role": "MAI Security and Regression Cross-Reviewer",
+      "status": "pending"
+    },
+    {
+      "id": "T2-09",
+      "phase": "Phase 1 + Phase 2",
+      "wave": "W4",
+      "departments": [12, 23],
+      "title": "Build isolated candidate Desktop ISO in Arch ext4 environment and run deep static EROFS verification",
+      "depends_on": ["T2-08"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    },
+    {
+      "id": "T3-01",
+      "phase": "Phase 1 + Phase 2",
+      "wave": "W5",
+      "departments": [1, 2, 3, 5, 6, 7, 8, 12, 13, 14, 15, 21, 22],
+      "title": "Live QEMU boot validation: Waydroid container+session boot, MAI UID 1000 service readiness, X.509 v1+v3 APK install/update/launch/reopen/uninstall via MAI, Hyprland windowing/input, bidirectional clipboard, PipeWire audio, Binder stress, cgroup/PSI telemetry, and negative broker security tests",
+      "depends_on": ["T2-09"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    },
+    {
+      "id": "T3-02",
+      "phase": "Phase 3",
+      "wave": "W5",
+      "departments": [9, 10, 11],
+      "title": "Live Android 13 / LineageOS 20.0 HAL inspection and reproducible AOSP/HAL architecture & PC API specification",
+      "depends_on": ["T3-01"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    },
+    {
+      "id": "T4-01",
+      "phase": "Phase 4",
+      "wave": "W5",
+      "departments": [18, 19, 20, 22],
+      "title": "Execute live multi-APK FOSS compatibility test matrix and produce CDD/CTS/VTS & lawful Google/GMS/Play Integrity audit",
+      "depends_on": ["T3-01"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    },
+    {
+      "id": "T5-01",
+      "phase": "Phase 5",
+      "wave": "W6",
+      "departments": [16, 17, 19, 20, 24],
+      "title": "Publish Verified Boot, TPM 2.0, 5-trust-domain separation, and Google certification readiness specification + live TPM/boot capability probe",
+      "depends_on": ["T3-01"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    },
+    {
+      "id": "T5-02",
+      "phase": "Phase 0-5 Finalization",
+      "wave": "W6",
+      "departments": [22, 23, 24],
+      "title": "Full regression suite, frozen manifest & M3 preservation verification, disposable VM cleanup, and final MAI engineering report",
+      "depends_on": ["T3-02", "T4-01", "T5-01"],
+      "owner_role": "Antigravity Lead",
+      "status": "pending"
+    }
+  ]
+}

@@ -1,26 +1,19 @@
 //! Flatpak backend for MAI Package Manager
 
-use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
-
-use super::{
-    Architecture, InstallProgress, InstallRequest, InstallStatus, PackageInfo, PackageManagerError,
-    PackageManagerResult, PackageSource, RemoveRequest, SearchQuery, SearchResult,
-};
+use tracing::info;
 
 /// Flatpak backend for package management
 pub struct FlatpakBackend {
+    // Retained for future Flatpak cache/system-scope wiring without altering `FlatpakBackend::new`.
+    #[allow(dead_code)]
     cache_dir: PathBuf,
     user_install: bool,
+    #[allow(dead_code)]
     system_install: bool,
     remote_name: String,
     repo_url: String,
@@ -128,7 +121,7 @@ impl FlatpakBackend {
         app_id: &str,
         progress_tx: tokio::sync::mpsc::Sender<super::InstallProgress>,
     ) -> Result<super::PackageInfo, anyhow::Error> {
-        let mut progress = super::InstallProgress {
+        let progress = super::InstallProgress {
             package_id: app_id.to_string(),
             status: super::InstallStatus::Downloading,
             progress_percent: 0.0,
@@ -152,7 +145,9 @@ impl FlatpakBackend {
             cmd.arg("--system");
         }
 
-        cmd.args([&self.remote_name, app_id]);
+        cmd.args([&self.remote_name, app_id])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
 
         // Start installation
         let mut child = cmd.spawn()?;
@@ -172,18 +167,22 @@ impl FlatpakBackend {
 
         let _ = progress_tx.send(progress.clone()).await;
 
-        // Monitor progress
-        while let Some(line) = self.read_output(&mut child).await {
-            // Parse flatpak output for progress
-            if let Some(progress_update) = self.parse_progress(&line).await {
-                progress.progress_percent = progress_update;
-                let _ = progress_tx.send(progress.clone()).await;
+        // Stream stdout once for progress updates.
+        if let Some(stdout) = child.stdout.take() {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Some(progress_update) = self.parse_progress(&line).await {
+                    progress.progress_percent = progress_update;
+                    let _ = progress_tx.send(progress.clone()).await;
+                }
             }
         }
 
-        let status = child.wait().await?;
-        if !status.success() {
-            return Err(anyhow::anyhow!("Flatpak install failed"));
+        let output = child.wait_with_output().await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!("Flatpak install failed: {}", stderr.trim()));
         }
 
         progress.status = super::InstallStatus::Installed;
@@ -199,35 +198,52 @@ impl FlatpakBackend {
         // Example: "Downloading: 45.2 MB / 120.5 MB (37%)"
         if line.contains("%") {
             // Extract percentage
-            if let Some(start) = line.find('(') {
-                if let Some(end) = line[start..].find('%') {
-                    let num_str = &line[start + 1..start + end];
-                    if let Ok(percent) = num_str.parse::<f32>() {
-                        return Some(percent);
-                    }
+            if let Some(start) = line.find('(')
+                && let Some(end) = line[start..].find('%')
+            {
+                let num_str = &line[start + 1..start + end];
+                if let Ok(percent) = num_str.parse::<f32>() {
+                    return Some(percent);
                 }
             }
         }
         None
     }
 
-    async fn read_output(&self, child: &mut tokio::process::Child) -> Option<String> {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut reader = BufReader::new(child.stdout.take()?);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.ok()?;
-        Some(line)
-    }
-
     async fn get_package_info(&self, app_id: &str) -> Result<super::PackageInfo, anyhow::Error> {
         let output = tokio::process::Command::new("flatpak")
-            .args(["info", app_id])
+            .args(["info", "--", app_id])
             .output()
             .await?;
 
-        // Parse flatpak info output
-        // This would parse the flatpak info output
-        Ok(super::PackageInfo::default())
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(anyhow::anyhow!(
+                "flatpak info failed for {app_id}: {}",
+                stderr.trim()
+            ));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut info = super::PackageInfo {
+            id: app_id.to_string(),
+            name: app_id.to_string(),
+            installed: true,
+            source: super::PackageSource::Flatpak,
+            ..super::PackageInfo::default()
+        };
+        for line in stdout.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                let value = value.trim();
+                match key.trim() {
+                    "ID" if !value.is_empty() => info.id = value.to_string(),
+                    "Version" if !value.is_empty() => info.version = value.to_string(),
+                    "License" if !value.is_empty() => info.license = value.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        Ok(info)
     }
 
     /// Remove a Flatpak application
@@ -299,7 +315,7 @@ impl FlatpakBackend {
                     id: parts[1].to_string(),
                     name: parts[0].to_string(),
                     version: parts[2].to_string(),
-                    version_code: 1,
+                    version_code: None,
                     description: String::new(),
                     summary: String::new(),
                     icon_url: None,
@@ -312,9 +328,10 @@ impl FlatpakBackend {
                     update_available: false,
                     latest_version: None,
                     architecture: super::Architecture::X86_64,
-                    min_sdk_version: 0,
-                    target_sdk_version: 0,
-                    permissions: Vec::new(),
+                    min_sdk_version: None,
+                    target_sdk_version: None,
+                    permissions: None,
+                    android_metadata: None,
                     features: Vec::new(),
                     screenshots: Vec::new(),
                     rating: None,

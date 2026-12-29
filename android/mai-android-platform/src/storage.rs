@@ -1,17 +1,13 @@
 //! Storage management for Android containers
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
 
 use super::{
     AndroidPlatformConfig, AndroidPlatformError, StorageConfig, StorageDriver, StoragePool,
@@ -103,7 +99,7 @@ impl StorageManager {
     /// Create Btrfs pool
     async fn create_btrfs_pool(
         &self,
-        path: &PathBuf,
+        path: &Path,
         size_gb: u64,
     ) -> Result<(), AndroidPlatformError> {
         // Create BTRFS filesystem
@@ -138,11 +134,7 @@ impl StorageManager {
     }
 
     /// Create ZFS pool
-    async fn create_zfs_pool(
-        &self,
-        path: &PathBuf,
-        size_gb: u64,
-    ) -> Result<(), AndroidPlatformError> {
+    async fn create_zfs_pool(&self, path: &Path, size_gb: u64) -> Result<(), AndroidPlatformError> {
         // Create ZFS dataset
         let dataset = format!("mai/pool/{}", path.file_name().unwrap().to_string_lossy());
 
@@ -158,7 +150,7 @@ impl StorageManager {
         }
 
         // Set compression
-        let dataset_name = format!("mai/containers");
+        let dataset_name = "mai/containers".to_string();
         let _ = tokio::process::Command::new("zfs")
             .args(["set", "compression=lz4", &dataset])
             .output()
@@ -168,11 +160,7 @@ impl StorageManager {
     }
 
     /// Create LVM pool
-    async fn create_lvm_pool(
-        &self,
-        path: &PathBuf,
-        size_gb: u64,
-    ) -> Result<(), AndroidPlatformError> {
+    async fn create_lvm_pool(&self, path: &Path, size_gb: u64) -> Result<(), AndroidPlatformError> {
         // Create logical volume
         let vg_name = "mai_vg";
         let lv_name = "containers";

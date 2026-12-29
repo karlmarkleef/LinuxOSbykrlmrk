@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::SystemTime;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Sandbox state
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +123,41 @@ pub struct ResourceLimits {
     pub cgroup_path: Option<PathBuf>,
 }
 
+/// Build `SandboxInfo` from a sandbox handle.
+fn sandbox_handle_to_info(handle: &SandboxHandle) -> SandboxInfo {
+    let state = handle.state.read().unwrap().clone();
+    let pid = *handle.pid.read().unwrap();
+    let started_at = *handle.started_at.read().unwrap();
+
+    SandboxInfo {
+        sandbox_id: handle.sandbox_id.clone(),
+        profile: handle.config.profile.clone(),
+        state,
+        pid,
+        created_at: handle.created_at,
+        started_at,
+        namespaces: NamespaceInfo {
+            mount: handle.config.mount_namespace,
+            network: handle.config.network_namespace,
+            pid: handle.config.pid_namespace,
+            user: handle.config.user_namespace,
+            ipc: handle.config.ipc_namespace,
+            uts: handle.config.uts_namespace,
+            cgroup: handle.config.cgroup_namespace,
+        },
+        seccomp_filter: handle.config.seccomp_profile.clone(),
+        selinux_context: handle.config.selinux_context.clone(),
+        capabilities: handle.config.capabilities.clone(),
+        dropped_capabilities: handle.config.dropped_capabilities.clone(),
+        resource_limits: ResourceLimits {
+            max_processes: handle.config.max_processes,
+            max_memory_mb: handle.config.max_memory_mb,
+            cpu_shares: handle.config.cpu_shares,
+            cgroup_path: None,
+        },
+    }
+}
+
 /// Sandbox handle for managing lifecycle
 #[derive(Debug, Clone)]
 pub struct SandboxHandle {
@@ -149,64 +184,69 @@ impl SandboxManager {
         profiles.insert("default".to_string(), SandboxConfig::default());
 
         // Strict profile
-        let mut strict = SandboxConfig::default();
-        strict.profile = "strict".to_string();
-        strict.read_only_rootfs = true;
-        strict.no_new_privs = true;
-        strict.max_processes = Some(100);
-        strict.max_memory_mb = Some(512);
+        let strict = SandboxConfig {
+            profile: "strict".to_string(),
+            read_only_rootfs: true,
+            no_new_privs: true,
+            max_processes: Some(100),
+            max_memory_mb: Some(512),
+            ..Default::default()
+        };
         profiles.insert("strict".to_string(), strict);
 
         // Minimal profile
-        let mut minimal = SandboxConfig::default();
-        minimal.profile = "minimal".to_string();
-        minimal.network_namespace = false;
-        minimal.capabilities = vec![];
-        minimal.dropped_capabilities = vec![
-            "CAP_SYS_ADMIN".to_string(),
-            "CAP_SYS_RESOURCE".to_string(),
-            "CAP_SYS_RAWIO".to_string(),
-            "CAP_DAC_OVERRIDE".to_string(),
-            "CAP_DAC_READ_SEARCH".to_string(),
-            "CAP_FOWNER".to_string(),
-            "CAP_FSETID".to_string(),
-            "CAP_KILL".to_string(),
-            "CAP_SETGID".to_string(),
-            "CAP_SETUID".to_string(),
-            "CAP_SETPCAP".to_string(),
-            "CAP_LINUX_IMMUTABLE".to_string(),
-            "CAP_NET_BIND_SERVICE".to_string(),
-            "CAP_NET_BROADCAST".to_string(),
-            "CAP_NET_ADMIN".to_string(),
-            "CAP_NET_RAW".to_string(),
-            "CAP_IPC_LOCK".to_string(),
-            "CAP_IPC_OWNER".to_string(),
-            "CAP_SYS_MODULE".to_string(),
-            "CAP_SYS_RAWIO".to_string(),
-            "CAP_SYS_CHROOT".to_string(),
-            "CAP_SYS_PTRACE".to_string(),
-            "CAP_SYS_PACCT".to_string(),
-            "CAP_SYS_ADMIN".to_string(),
-            "CAP_SYS_BOOT".to_string(),
-            "CAP_SYS_NICE".to_string(),
-            "CAP_SYS_RESOURCE".to_string(),
-            "CAP_SYS_TIME".to_string(),
-            "CAP_SYS_TTY_CONFIG".to_string(),
-            "CAP_MKNOD".to_string(),
-            "CAP_LEASE".to_string(),
-            "CAP_AUDIT_WRITE".to_string(),
-            "CAP_AUDIT_CONTROL".to_string(),
-            "CAP_SETFCAP".to_string(),
-            "CAP_MAC_OVERRIDE".to_string(),
-            "CAP_MAC_ADMIN".to_string(),
-            "CAP_SYSLOG".to_string(),
-            "CAP_WAKE_ALARM".to_string(),
-            "CAP_BLOCK_SUSPEND".to_string(),
-            "CAP_AUDIT_READ".to_string(),
-            "CAP_PERFMON".to_string(),
-            "CAP_BPF".to_string(),
-            "CAP_CHECKPOINT_RESTORE".to_string(),
-        ];
+        let minimal = SandboxConfig {
+            profile: "minimal".to_string(),
+            network_namespace: false,
+            capabilities: vec![],
+            // Drop every capability the container does not need. The list must
+            // stay duplicate-free: a repeated entry is a maintenance bug that
+            // hides which capabilities are actually dropped (regression test:
+            // `minimal_profile_dropped_capabilities_have_no_duplicates`).
+            dropped_capabilities: vec![
+                "CAP_SYS_ADMIN".to_string(),
+                "CAP_SYS_RESOURCE".to_string(),
+                "CAP_SYS_RAWIO".to_string(),
+                "CAP_DAC_OVERRIDE".to_string(),
+                "CAP_DAC_READ_SEARCH".to_string(),
+                "CAP_FOWNER".to_string(),
+                "CAP_FSETID".to_string(),
+                "CAP_KILL".to_string(),
+                "CAP_SETGID".to_string(),
+                "CAP_SETUID".to_string(),
+                "CAP_SETPCAP".to_string(),
+                "CAP_LINUX_IMMUTABLE".to_string(),
+                "CAP_NET_BIND_SERVICE".to_string(),
+                "CAP_NET_BROADCAST".to_string(),
+                "CAP_NET_ADMIN".to_string(),
+                "CAP_NET_RAW".to_string(),
+                "CAP_IPC_LOCK".to_string(),
+                "CAP_IPC_OWNER".to_string(),
+                "CAP_SYS_MODULE".to_string(),
+                "CAP_SYS_CHROOT".to_string(),
+                "CAP_SYS_PTRACE".to_string(),
+                "CAP_SYS_PACCT".to_string(),
+                "CAP_SYS_BOOT".to_string(),
+                "CAP_SYS_NICE".to_string(),
+                "CAP_SYS_TIME".to_string(),
+                "CAP_SYS_TTY_CONFIG".to_string(),
+                "CAP_MKNOD".to_string(),
+                "CAP_LEASE".to_string(),
+                "CAP_AUDIT_WRITE".to_string(),
+                "CAP_AUDIT_CONTROL".to_string(),
+                "CAP_SETFCAP".to_string(),
+                "CAP_MAC_OVERRIDE".to_string(),
+                "CAP_MAC_ADMIN".to_string(),
+                "CAP_SYSLOG".to_string(),
+                "CAP_WAKE_ALARM".to_string(),
+                "CAP_BLOCK_SUSPEND".to_string(),
+                "CAP_AUDIT_READ".to_string(),
+                "CAP_PERFMON".to_string(),
+                "CAP_BPF".to_string(),
+                "CAP_CHECKPOINT_RESTORE".to_string(),
+            ],
+            ..Default::default()
+        };
         profiles.insert("minimal".to_string(), minimal);
 
         Ok(Self {
@@ -311,23 +351,14 @@ impl SandboxManager {
 
         *handle.state.write().unwrap() = SandboxState::Configuring;
 
-        // This would create the actual sandbox using:
-        // - unshare() for namespaces
-        // - setns() for joining existing namespaces
-        // - seccomp filter installation
-        // - capability dropping
-        // - SELinux context transition
-        // - cgroup configuration
-
-        // For now, simulate the startup
-        let pid = unsafe { libc::getpid() } as u32; // Placeholder - real implementation would fork
-
-        *handle.pid.write().unwrap() = Some(pid);
-        *handle.state.write().unwrap() = SandboxState::Active;
-        *handle.started_at.write().unwrap() = Some(SystemTime::now());
-
-        info!("Started sandbox: {} (PID: {})", sandbox_id, pid);
-        Ok(())
+        // Host-side standalone process sandboxing is not implemented here;
+        // Waydroid owns the LXC container lifecycle and isolation boundary.
+        // Fail closed instead of returning the current PID as an active sandbox.
+        *handle.state.write().unwrap() = SandboxState::Unsupported;
+        Err(SecurityError::SandboxError(
+            "host process sandbox execution is not implemented; Waydroid owns LXC container isolation"
+                .to_string(),
+        ))
     }
 
     /// Stop a sandbox
@@ -381,37 +412,7 @@ impl SandboxManager {
             })?
             .clone();
 
-        let state = handle.state.read().unwrap().clone();
-        let pid = handle.pid.read().unwrap().clone();
-        let started_at = handle.started_at.read().unwrap().clone();
-
-        Ok(SandboxInfo {
-            sandbox_id: handle.sandbox_id,
-            profile: handle.config.profile.clone(),
-            state,
-            pid,
-            created_at: handle.created_at,
-            started_at,
-            namespaces: NamespaceInfo {
-                mount: handle.config.mount_namespace,
-                network: handle.config.network_namespace,
-                pid: handle.config.pid_namespace,
-                user: handle.config.user_namespace,
-                ipc: handle.config.ipc_namespace,
-                uts: handle.config.uts_namespace,
-                cgroup: handle.config.cgroup_namespace,
-            },
-            seccomp_filter: handle.config.seccomp_profile.clone(),
-            selinux_context: handle.config.selinux_context.clone(),
-            capabilities: handle.config.capabilities.clone(),
-            dropped_capabilities: handle.config.dropped_capabilities.clone(),
-            resource_limits: ResourceLimits {
-                max_processes: handle.config.max_processes,
-                max_memory_mb: handle.config.max_memory_mb,
-                cpu_shares: handle.config.cpu_shares,
-                cgroup_path: None,
-            },
-        })
+        Ok(sandbox_handle_to_info(&handle))
     }
 
     /// List all sandboxes
@@ -436,9 +437,13 @@ impl SandboxManager {
 
     /// Get sandbox info for an app
     pub async fn get_sandbox_info(&self, app_id: &str) -> SecurityResult<Option<SandboxInfo>> {
-        // In a real implementation, this would look up the sandbox for the app
-        // For now, return None
-        Ok(None)
+        // Look up the sandbox scoped to this app. An unknown app ID has
+        // no sandbox (fail closed) instead of inheriting a default.
+        let sandboxes = self.sandboxes.read().unwrap();
+        match sandboxes.get(app_id) {
+            Some(handle) => Ok(Some(sandbox_handle_to_info(handle))),
+            None => Ok(None),
+        }
     }
 }
 
@@ -449,5 +454,85 @@ impl Default for SandboxManager {
             profiles: Arc::new(RwLock::new(HashMap::new())),
             next_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_profile_dropped_capabilities_have_no_duplicates() {
+        let manager = SandboxManager::new().expect("SandboxManager::new");
+        let minimal = manager
+            .get_profile("minimal")
+            .expect("minimal profile must be registered");
+
+        let mut seen = std::collections::HashSet::new();
+        for cap in &minimal.dropped_capabilities {
+            assert!(
+                seen.insert(cap.clone()),
+                "duplicate dropped capability in minimal profile: {cap}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimal_profile_still_drops_security_critical_capabilities() {
+        let manager = SandboxManager::new().expect("SandboxManager::new");
+        let minimal = manager
+            .get_profile("minimal")
+            .expect("minimal profile must be registered");
+
+        let dropped: std::collections::HashSet<&str> = minimal
+            .dropped_capabilities
+            .iter()
+            .map(|s| s.as_str())
+            .collect();
+
+        // Capabilities that must never survive into the Android container.
+        for required in [
+            "CAP_SYS_ADMIN",
+            "CAP_SYS_MODULE",
+            "CAP_SYS_RAWIO",
+            "CAP_SYS_PTRACE",
+            "CAP_SYS_BOOT",
+            "CAP_BPF",
+            "CAP_MAC_ADMIN",
+        ] {
+            assert!(
+                dropped.contains(required),
+                "{required} must be in minimal.dropped_capabilities"
+            );
+        }
+    }
+
+    #[test]
+    fn minimal_profile_disables_network_namespace() {
+        let manager = SandboxManager::new().expect("SandboxManager::new");
+        let minimal = manager
+            .get_profile("minimal")
+            .expect("minimal profile must be registered");
+
+        assert!(!minimal.network_namespace);
+        assert!(minimal.capabilities.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_sandbox_fails_closed_instead_of_simulating_active_state() {
+        let manager = SandboxManager::new().expect("SandboxManager::new");
+        let handle = manager
+            .create_sandbox(SandboxConfig::default())
+            .await
+            .expect("create sandbox record");
+        let error = manager
+            .start_sandbox(&handle.sandbox_id)
+            .await
+            .expect_err("unimplemented host sandbox must fail closed");
+        assert!(error.to_string().contains("not implemented"));
+        assert_eq!(
+            manager.get_state(&handle.sandbox_id).await.unwrap(),
+            SandboxState::Unsupported
+        );
     }
 }

@@ -18,6 +18,46 @@ USERNAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 TIMEZONE_PATTERN = re.compile(r"^[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+.-]+)*$")
 KEYBOARD_LAYOUTS = {"us", "gb", "de", "fr"}
 PERFORMANCE_PROFILES = {"Ultra Lite", "Balanced", "Cinematic", "Custom"}
+DEFAULT_SYSTEM_VERSION = "0.0.3_dev"
+DEFAULT_SYSTEM_BUILD = "021226_11911"
+
+
+def _load_system_identity() -> dict[str, str]:
+    """Read Mark Linux VERSION and BUILD_ID from os-release or repo metadata."""
+    # 1. Prefer live Mark Linux /etc/os-release when running on the target OS.
+    for os_rel in (Path("/etc/os-release"), Path("/usr/lib/os-release")):
+        try:
+            text = os_rel.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fields: dict[str, str] = {}
+        for line in text.splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                k, v = line.split("=", 1)
+                fields[k.strip()] = v.strip().strip('"').strip("'")
+        if fields.get("ID") == "marklinux" and fields.get("VERSION_ID") and fields.get("BUILD_ID"):
+            return {
+                "name": fields.get("NAME", "Mark Linux"),
+                "version": fields["VERSION_ID"],
+                "build": fields["BUILD_ID"],
+            }
+
+    # 2. Fall back to repository VERSION / BUILD_ID when invoked from source tree.
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        ver_file = parent / "VERSION"
+        bid_file = parent / "BUILD_ID"
+        if ver_file.is_file() and bid_file.is_file():
+            ver = ver_file.read_text(encoding="utf-8").strip()
+            bid = bid_file.read_text(encoding="utf-8").strip()
+            if ver and bid:
+                return {"name": "Mark Linux", "version": ver, "build": bid}
+
+    return {
+        "name": "Mark Linux",
+        "version": DEFAULT_SYSTEM_VERSION,
+        "build": DEFAULT_SYSTEM_BUILD,
+    }
 
 
 def build_plan(payload: dict[str, Any], zoneinfo_root: Path = Path("/usr/share/zoneinfo")) -> dict[str, Any]:
@@ -60,7 +100,7 @@ def build_plan(payload: dict[str, Any], zoneinfo_root: Path = Path("/usr/share/z
     return {
         "plan_format": 1,
         "created_utc": datetime.now(timezone.utc).isoformat(),
-        "system": {"name": "Mark Linux", "version": "0.0.2_dev", "build": "201126_021"},
+        "system": _load_system_identity(),
         "mode": "plan-only",
         "target": {
             "device_path": disk_path,

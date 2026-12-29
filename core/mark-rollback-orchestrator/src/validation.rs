@@ -1,15 +1,11 @@
 //! Validation functions for rollback candidates and operations.
 
 use super::error::RollbackError;
-use chrono::{DateTime, Utc};
 use mark_snapshot_manager::{
-    RollbackCandidate, RollbackValidation, SnapshotConsistency, SnapshotHealth, SnapshotId,
-    SnapshotKind, SnapshotMetadata, SnapshotState,
+    RollbackCandidate, RollbackValidation, SnapshotId, SnapshotMetadata, SnapshotState,
 };
-use mark_storage_backend::{AuthorizationToken, DeviceIdentity, run_command};
-use mark_system_backend;
 use mark_thin_pool_monitor::{MonitoringPolicy, ThinPoolHealth, collect_status};
-use uuid::Uuid;
+use std::future::Future;
 
 /// Result of rollback candidate validation.
 #[derive(Debug, Clone)]
@@ -145,14 +141,28 @@ pub fn to_rollback_validation(result: &ValidationResult) -> RollbackValidation {
 /// Get all valid rollback candidates.
 pub async fn get_rollback_candidates() -> Result<Vec<RollbackCandidate>, RollbackError> {
     let validation_results = validate_all_snapshots().await?;
+    collect_valid_candidates(validation_results, get_snapshot_metadata).await
+}
+
+/// Build [`RollbackCandidate`] entries from validated `(SnapshotId, ValidationResult)` pairs,
+/// querying metadata for each actual validated target snapshot ID.
+async fn collect_valid_candidates<F, Fut>(
+    validation_results: Vec<(SnapshotId, ValidationResult)>,
+    mut fetch_metadata: F,
+) -> Result<Vec<RollbackCandidate>, RollbackError>
+where
+    F: FnMut(SnapshotId) -> Fut,
+    Fut: Future<Output = Result<SnapshotMetadata, RollbackError>>,
+{
     let mut candidates = Vec::new();
-    for r in validation_results.into_iter().filter(|r| r.valid) {
-        let snapshot_id = r
-            .checks
-            .snapshot_exists
-            .then_some(SnapshotId::new())
-            .unwrap_or_default();
-        let snapshot = get_snapshot_metadata(snapshot_id).await?;
+    for (snapshot_id, r) in validation_results.into_iter().filter(|(_, r)| r.valid) {
+        let snapshot = fetch_metadata(snapshot_id).await?;
+        if snapshot.id != snapshot_id {
+            return Err(RollbackError::NotEligible(format!(
+                "Snapshot metadata ID mismatch: expected {snapshot_id}, got {}",
+                snapshot.id
+            )));
+        }
         candidates.push(RollbackCandidate {
             snapshot,
             validation: to_rollback_validation(&r),
@@ -163,14 +173,14 @@ pub async fn get_rollback_candidates() -> Result<Vec<RollbackCandidate>, Rollbac
 }
 
 /// Validate all snapshots for rollback eligibility.
-async fn validate_all_snapshots() -> Result<Vec<ValidationResult>, RollbackError> {
+async fn validate_all_snapshots() -> Result<Vec<(SnapshotId, ValidationResult)>, RollbackError> {
     let inventory = mark_snapshot_manager::get_snapshot_inventory(None)?;
     let mut results = Vec::new();
 
     for snapshot in inventory.snapshots {
         if snapshot.state == SnapshotState::Created {
             let result = validate_rollback_candidate(snapshot.id).await?;
-            results.push(result);
+            results.push((snapshot.id, result));
         }
     }
 
@@ -275,6 +285,71 @@ fn estimate_recovery_time() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
+    use mark_snapshot_manager::{
+        SnapshotConsistency, SnapshotError, SnapshotHealth, SnapshotKind, SnapshotProtection,
+        SnapshotRetentionPolicy,
+    };
+    use std::sync::{Arc, Mutex};
+
+    fn sample_metadata(id: SnapshotId) -> SnapshotMetadata {
+        let now = Utc::now();
+        SnapshotMetadata {
+            id,
+            name: format!("snap-{id}"),
+            lv_name: format!("lv-snap-{id}"),
+            origin_lv: mark_lvm_allocation::LV_ROOT.to_string(),
+            vg_name: mark_lvm_allocation::VG_NAME.to_string(),
+            pool_name: mark_lvm_allocation::THIN_POOL_NAME.to_string(),
+            kind: SnapshotKind::Manual,
+            state: SnapshotState::Created,
+            health: SnapshotHealth::Healthy,
+            consistency: SnapshotConsistency::FilesystemQuiesced,
+            consistency_hooks_executed: Vec::new(),
+            consistency_hooks_failed: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            deleted_at: None,
+            origin_size_bytes: 1024 * 1024 * 1024,
+            pool_data_percent_at_creation: 10,
+            pool_metadata_percent_at_creation: 5,
+            current_pool_data_percent: 12,
+            current_pool_metadata_percent: 6,
+            update_transaction_id: None,
+            mai_checkpoint_created: false,
+            mai_checkpoint_id: None,
+            mai_checkpoint_status: None,
+            protection: SnapshotProtection::new(),
+            retention_policy: SnapshotRetentionPolicy::for_kind(SnapshotKind::Manual),
+            update_tx_pre_snapshot_id: None,
+            update_tx_post_snapshot_id: None,
+            rollback_reference_count: 0,
+            description: Some("test snapshot".to_string()),
+            last_verified_at: Some(now),
+            verification_status: None,
+            size_bytes: 1024 * 1024,
+        }
+    }
+
+    fn valid_result() -> ValidationResult {
+        ValidationResult {
+            valid: true,
+            checks: ValidationChecks {
+                snapshot_exists: true,
+                snapshot_healthy: true,
+                origin_lv_matches: true,
+                vg_identity_ok: true,
+                pool_identity_ok: true,
+                reserve_maintained: true,
+                thin_pool_healthy: true,
+                not_referenced_by_rollback: true,
+                authorization_valid: false,
+                filesystem_ext4: true,
+            },
+            errors: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
 
     #[test]
     fn test_validation_result_default() {
@@ -301,5 +376,72 @@ mod tests {
         assert!(!checks.not_referenced_by_rollback);
         assert!(!checks.authorization_valid);
         assert!(!checks.filesystem_ext4);
+    }
+
+    #[tokio::test]
+    async fn test_collect_valid_candidates_queries_actual_snapshot_ids() {
+        let id_valid_a = SnapshotId::new();
+        let id_invalid = SnapshotId::new();
+        let id_valid_b = SnapshotId::new();
+
+        let mut invalid_res = valid_result();
+        invalid_res.valid = false;
+        invalid_res.errors.push("unhealthy".to_string());
+
+        let queried_ids = Arc::new(Mutex::new(Vec::new()));
+        let queried_clone = Arc::clone(&queried_ids);
+
+        let candidates = collect_valid_candidates(
+            vec![
+                (id_valid_a, valid_result()),
+                (id_invalid, invalid_res),
+                (id_valid_b, valid_result()),
+            ],
+            move |id| {
+                let queried = Arc::clone(&queried_clone);
+                async move {
+                    queried.lock().unwrap().push(id);
+                    Ok(sample_metadata(id))
+                }
+            },
+        )
+        .await
+        .expect("valid candidates must resolve");
+
+        assert_eq!(
+            *queried_ids.lock().unwrap(),
+            vec![id_valid_a, id_valid_b],
+            "validation must query the exact target snapshot IDs rather than random IDs"
+        );
+        let candidate_ids: Vec<SnapshotId> = candidates.iter().map(|c| c.snapshot.id).collect();
+        assert_eq!(candidate_ids, vec![id_valid_a, id_valid_b]);
+    }
+
+    #[tokio::test]
+    async fn test_collect_valid_candidates_rejects_metadata_id_mismatch() {
+        let requested_id = SnapshotId::new();
+        let mismatched_id = SnapshotId::new();
+
+        let err =
+            collect_valid_candidates(vec![(requested_id, valid_result())], move |_| async move {
+                Ok(sample_metadata(mismatched_id))
+            })
+            .await
+            .expect_err("mismatched snapshot metadata ID must fail closed");
+        assert!(matches!(err, RollbackError::NotEligible(_)));
+    }
+
+    #[tokio::test]
+    async fn test_validate_rollback_candidate_queries_exact_requested_id() {
+        let target_id = SnapshotId::new();
+        let err = validate_rollback_candidate(target_id)
+            .await
+            .expect_err("non-existent snapshot must fail validation");
+        match err {
+            RollbackError::SnapshotValidation(SnapshotError::SnapshotNotFound(missing_id)) => {
+                assert_eq!(missing_id, target_id.to_string());
+            }
+            other => panic!("expected SnapshotNotFound for exact target_id, got {other:?}"),
+        }
     }
 }

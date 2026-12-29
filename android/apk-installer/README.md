@@ -37,9 +37,11 @@ mark-apk-inspect /path/to/app.apk
   "valid_apk": true,
   "supported_abis": ["arm64-v8a", "armeabi-v7a"],
   "has_native_x86_64": false,
+  "has_native_x86": false,
   "has_native_arm64": true,
+  "has_native_arm32": true,
   "needs_arm_translation": true,
-  "translation_method": "libndk-translation",
+  "translation_method": "arm-native-bridge",
   "files_count": 142
 }
 ```
@@ -52,6 +54,7 @@ APKs embed native libraries under `lib/<ABI>/`. The inspector reads the ZIP cent
 |-------------|-----|
 | `lib/arm64-v8a/` | 64-bit ARM |
 | `lib/armeabi-v7a/` | 32-bit ARM |
+| `lib/armeabi/` | 32-bit ARM (legacy) |
 | `lib/x86_64/` | 64-bit x86 |
 | `lib/x86/` | 32-bit x86 |
 

@@ -32,23 +32,22 @@ libloading = { workspace = true }
 tracing = { workspace = true, features = ["std"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
 
+# For registry path resolution
+dirs = "5.0"
+
 # Image handling
 image = "0.24"
 base64 = "0.21"
-zip = "0.6"
+zip = { workspace = true }
 roxmltree = "0.20"
-
-# Wayland (optional for wayland feature)
-wayland-client = { workspace = true, optional = true }
-smithay-client-toolkit = { workspace = true, optional = true }
 
 [features]
 default = ["tokio-runtime"]
 tokio-runtime = ["tokio/rt-multi-thread"]
-wayland = ["wayland-client", "smithay-client-toolkit"]
 dev = ["tracing-subscriber"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 pretty_assertions = { workspace = true }
 

@@ -3,11 +3,9 @@
 use crate::{
     AudioBridgeError, AudioBridgeResult, AudioDevice, AudioFormat, DeviceDirection, DeviceType,
 };
-use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
-use uuid::Uuid;
 
 /// Audio device manager
 pub struct DeviceManager {

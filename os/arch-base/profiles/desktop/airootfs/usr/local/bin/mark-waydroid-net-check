@@ -1,0 +1,411 @@
+#!/usr/bin/env bash
+# Read-only end-to-end networking diagnostic for Mark Linux Waydroid/MAI.
+# Dynamically detects the host egress interface (including policy-routed VPNs),
+# waydroid0 link/veth state & subnet/gateway, NetworkManager unmanaged config +
+# live nmcli state, dnsmasq process & listening sockets, egress-agnostic NAT /
+# FORWARD rules, coexisting firewall drop policies, and inside-container IP,
+# Android netd per-table default route, gateway ping, external IPv4, and DNS.
+set -uo pipefail
+
+bridge_if="waydroid0"
+nft_table="marklinux_waydroid"
+json_out=""
+failures=0
+skips=0
+results_tsv="$(mktemp 2>/dev/null || echo "")"
+cleanup() {
+  if [[ -n "$results_tsv" && -f "$results_tsv" ]]; then
+    rm -f "$results_tsv"
+  fi
+}
+trap cleanup EXIT
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --bridge) bridge_if="${2:-}"; shift 2 ;;
+    --nft-table) nft_table="${2:-}"; shift 2 ;;
+    --json-out) json_out="${2:-}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: mark-waydroid-net-check [--bridge IFACE] [--nft-table NAME] [--json-out FILE]"
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ ! "$bridge_if" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]]; then
+  echo "Invalid bridge interface name: $bridge_if" >&2
+  exit 2
+fi
+if [[ ! "$nft_table" =~ ^[a-zA-Z0-9_]{1,48}$ ]]; then
+  echo "Invalid nftables table name: $nft_table" >&2
+  exit 2
+fi
+
+record() {
+  local layer="$1" status="$2" detail="$3"
+  printf '[%s] %s — %s\n' "$status" "$layer" "$detail"
+  if [[ -n "$results_tsv" ]]; then
+    printf '%s\t%s\t%s\n' "$layer" "$status" "$detail" >> "$results_tsv"
+  fi
+  if [[ "$status" == "FAIL" ]]; then
+    failures=$((failures + 1))
+  elif [[ "$status" == "SKIP" ]]; then
+    skips=$((skips + 1))
+  fi
+}
+
+echo "=== Mark Linux Waydroid Networking Diagnostic (read-only) ==="
+
+# 1. Host egress interface & route (supports policy-routed VPNs via route get 1.1.1.1)
+egress="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+if [[ -z "$egress" || "$egress" == "lo" ]]; then
+  egress="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+fi
+if [[ -n "$egress" ]]; then
+  record "host_default_route" "PASS" "egress=${egress}"
+else
+  record "host_default_route" "FAIL" "no IPv4 route to 1.1.1.1 or default route on host"
+fi
+
+# 2. IPv4 forwarding
+ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown)"
+if [[ "$ip_fwd" == "1" ]]; then
+  record "ipv4_forwarding" "PASS" "net.ipv4.ip_forward=1"
+else
+  record "ipv4_forwarding" "FAIL" "net.ipv4.ip_forward=${ip_fwd} (expected 1)"
+fi
+
+# 3. Dynamic bridge UP/state, enslaved veth*, & subnet detection
+link_line="$(ip -o link show dev "$bridge_if" 2>/dev/null || true)"
+addr_cidr="$(ip -4 -o addr show dev "$bridge_if" 2>/dev/null | awk '{print $4; exit}')"
+subnet=""
+gateway=""
+enslaved_ports="$(ip -o link show master "$bridge_if" 2>/dev/null | awk -F': ' '{print $2}' | sed 's/@.*//' | paste -sd, - || true)"
+if [[ -n "$link_line" && -n "$addr_cidr" ]]; then
+  flags="${link_line#*<}"
+  flags="${flags%%>*}"
+  operstate="$(awk '{for (i=1; i<=NF; i++) if ($i == "state") {print $(i+1); exit}}' <<< "$link_line")"
+  pair="$(PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+import ipaddress, sys
+iface = ipaddress.IPv4Interface(sys.argv[1])
+print(f"{iface.network}\t{iface.ip}")
+' "$addr_cidr")"
+  subnet="${pair%%$'\t'*}"
+  gateway="${pair#*$'\t'}"
+  if [[ ",${flags}," == *",UP,"* ]]; then
+    record "waydroid_bridge" "PASS" "bridge=${bridge_if} admin=UP operstate=${operstate:-unknown} subnet=${subnet} gateway=${gateway} ports=${enslaved_ports:-none}"
+  else
+    record "waydroid_bridge" "FAIL" "bridge=${bridge_if} is administratively DOWN (operstate=${operstate:-unknown} subnet=${subnet} gateway=${gateway})"
+  fi
+else
+  record "waydroid_bridge" "FAIL" "bridge ${bridge_if} missing or has no IPv4 address"
+fi
+
+# Determine container running state early so veth & guest checks are consistent.
+container_running=0
+if command -v lxc-info >/dev/null 2>&1; then
+  lxc_st="$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -s 2>/dev/null | awk '/^State:/ {print $2; exit}' || true)"
+  if [[ "$lxc_st" == "RUNNING" ]]; then
+    container_running=1
+  elif [[ "$lxc_st" != "STOPPED" && "$lxc_st" != "FROZEN" ]] && command -v waydroid >/dev/null 2>&1; then
+    if timeout 5 waydroid status 2>/dev/null | grep -qi 'Container:.*RUNNING'; then
+      container_running=1
+    fi
+  fi
+elif command -v waydroid >/dev/null 2>&1; then
+  if timeout 5 waydroid status 2>/dev/null | grep -qi 'Container:.*RUNNING'; then
+    container_running=1
+  fi
+fi
+
+if [[ -n "$enslaved_ports" ]]; then
+  record "waydroid_bridge_veth" "PASS" "enslaved port(s) on ${bridge_if}: ${enslaved_ports}"
+elif (( container_running )); then
+  record "waydroid_bridge_veth" "FAIL" "Waydroid container is RUNNING but no veth port is enslaved to ${bridge_if}"
+else
+  record "waydroid_bridge_veth" "SKIP" "no enslaved veth port (Waydroid container not RUNNING)"
+fi
+
+# 4. NetworkManager unmanaged config & live nmcli status
+nm_cfg="/etc/NetworkManager/conf.d/90-marklinux-waydroid-unmanaged.conf"
+if [[ -f "$nm_cfg" ]] && grep -q "${bridge_if}" "$nm_cfg" && grep -qE '(managed=0|unmanaged-devices=)' "$nm_cfg"; then
+  record "networkmanager_unmanaged_cfg" "PASS" "90-marklinux-waydroid-unmanaged.conf present and covers ${bridge_if}"
+elif [[ -f "$nm_cfg" ]]; then
+  record "networkmanager_unmanaged_cfg" "FAIL" "90-marklinux-waydroid-unmanaged.conf present but missing unmanaged directive for ${bridge_if}"
+else
+  record "networkmanager_unmanaged_cfg" "FAIL" "missing ${nm_cfg}"
+fi
+
+if command -v nmcli >/dev/null 2>&1 && nmcli -t -f RUNNING general 2>/dev/null | grep -qx 'running'; then
+  if [[ -n "$link_line" ]]; then
+    nm_state="$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: -v d="$bridge_if" '$1 == d {print $2; exit}' || true)"
+    if [[ "$nm_state" == *"unmanaged"* ]]; then
+      record "networkmanager_live_status" "PASS" "nmcli reports ${bridge_if} is ${nm_state}"
+    elif [[ -n "$nm_state" ]]; then
+      record "networkmanager_live_status" "FAIL" "nmcli reports ${bridge_if} state=${nm_state} (expected unmanaged)"
+    else
+      record "networkmanager_live_status" "SKIP" "nmcli did not report device ${bridge_if}"
+    fi
+  else
+    record "networkmanager_live_status" "SKIP" "bridge ${bridge_if} absent; cannot query nmcli device state"
+  fi
+else
+  record "networkmanager_live_status" "SKIP" "NetworkManager not active"
+fi
+
+# 5. dnsmasq process & listening sockets (ss -ulnp / ss -tlnp on :53 and :67)
+if pgrep -af "dnsmasq.*${bridge_if}" >/dev/null 2>&1; then
+  record "dnsmasq_process" "PASS" "dnsmasq running for ${bridge_if}"
+else
+  record "dnsmasq_process" "FAIL" "no dnsmasq process bound to ${bridge_if}"
+fi
+
+if command -v ss >/dev/null 2>&1 && [[ -n "$gateway" ]]; then
+  udp_addrs="$(ss -H -ulnp 2>/dev/null | awk '{print $4}' || true)"
+  tcp_addrs="$(ss -H -tlnp 2>/dev/null | awk '{print $4}' || true)"
+  gw_re="${gateway//./\\.}"
+  br_re="${bridge_if//./\\.}"
+  has_udp53=0
+  has_tcp53=0
+  has_udp67=0
+  grep -Eq "^(${gw_re}|0\.0\.0\.0|\*)(%${br_re})?:53$" <<< "$udp_addrs" && has_udp53=1
+  grep -Eq "^(${gw_re}|0\.0\.0\.0|\*)(%${br_re})?:53$" <<< "$tcp_addrs" && has_tcp53=1
+  grep -Eq "^(${gw_re}|0\.0\.0\.0|\*)(%${br_re})?:67$" <<< "$udp_addrs" && has_udp67=1
+  if (( has_udp53 && has_udp67 )); then
+    record "dnsmasq_sockets" "PASS" "listening on ${gateway} (udp53=${has_udp53} tcp53=${has_tcp53} udp67=${has_udp67})"
+  else
+    record "dnsmasq_sockets" "FAIL" "missing expected DNS/DHCP listener on ${gateway}/${bridge_if} (udp53=${has_udp53} tcp53=${has_tcp53} udp67=${has_udp67})"
+  fi
+else
+  record "dnsmasq_sockets" "SKIP" "ss unavailable or bridge gateway unknown"
+fi
+
+# 6. Exact egress-agnostic NAT/FORWARD rules for detected bridge+subnet
+if command -v nft >/dev/null 2>&1 && nft list table inet "$nft_table" >/dev/null 2>&1; then
+  table_out="$(nft list table inet "$nft_table" 2>/dev/null || true)"
+  if [[ -n "$subnet" ]] \
+     && grep -Fq "iifname \"${bridge_if}\" udp dport { 53, 67, 68 } accept" <<< "$table_out" \
+     && grep -Fq "iifname \"${bridge_if}\" tcp dport 53 accept" <<< "$table_out" \
+     && grep -Fq "iifname \"${bridge_if}\" oifname != \"${bridge_if}\" ip saddr ${subnet} accept" <<< "$table_out" \
+     && grep -Fq "iifname != \"${bridge_if}\" oifname \"${bridge_if}\" ip daddr ${subnet} ct state established,related accept" <<< "$table_out" \
+     && (grep -Fq "ip saddr ${subnet} ip daddr != ${subnet} oifname != { \"lo\", \"${bridge_if}\" } masquerade" <<< "$table_out" \
+         || grep -Fq "ip saddr ${subnet} ip daddr != ${subnet} oifname != { \"${bridge_if}\", \"lo\" } masquerade" <<< "$table_out"); then
+    record "nat_and_forward" "PASS" "nftables inet ${nft_table} egress-agnostic rules cover ${bridge_if} (${subnet})"
+  else
+    record "nat_and_forward" "FAIL" "nftables inet ${nft_table} exists but rules are incomplete or legacy for ${bridge_if} (${subnet:-unknown}); run 'sudo mark-waydroid-net-setup --apply --yes'"
+  fi
+elif command -v iptables >/dev/null 2>&1 \
+     && [[ -n "$subnet" ]] \
+     && iptables -t nat -S POSTROUTING 2>/dev/null | grep -qE "MASQUERADE.*${subnet}|${subnet}.*MASQUERADE" \
+     && iptables -t filter -S FORWARD 2>/dev/null | grep -qE -- "-i ${bridge_if}.*${subnet}.*ACCEPT"; then
+  record "nat_and_forward" "PASS" "iptables NAT MASQUERADE + FORWARD cover ${bridge_if} (${subnet})"
+else
+  record "nat_and_forward" "FAIL" "no matching NAT/FORWARD rule for ${bridge_if} (${subnet:-unknown}); run 'sudo mark-waydroid-net-setup --apply --yes'"
+fi
+
+# 7. Active firewall manager detection (clean array join; never produces 'none,ufw')
+fw_mgrs=()
+firewalld_active=0
+ufw_active=0
+if command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-active --quiet firewalld 2>/dev/null; then
+    fw_mgrs+=("firewalld")
+    firewalld_active=1
+  fi
+  if systemctl is-active --quiet ufw 2>/dev/null; then
+    fw_mgrs+=("ufw")
+    ufw_active=1
+  fi
+fi
+if (( ! ufw_active )) && command -v ufw >/dev/null 2>&1; then
+  if ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    fw_mgrs+=("ufw")
+    ufw_active=1
+  fi
+fi
+if (( ${#fw_mgrs[@]} > 0 )); then
+  fw_mgr="$(IFS=,; echo "${fw_mgrs[*]}")"
+else
+  fw_mgr="none"
+fi
+record "firewall_manager" "PASS" "active=${fw_mgr}"
+
+# 8. Coexisting drop policies in ip filter / inet filter / user_fw / firewalld / ufw
+coexist_issues=()
+if (( firewalld_active )) && command -v firewall-cmd >/dev/null 2>&1; then
+  if ! firewall-cmd --zone=trusted --query-interface="$bridge_if" >/dev/null 2>&1; then
+    coexist_issues+=("firewalld active without ${bridge_if} in trusted zone")
+  fi
+fi
+if (( ufw_active )) && command -v ufw >/dev/null 2>&1; then
+  if ! ufw status 2>/dev/null | grep -q "$bridge_if"; then
+    coexist_issues+=("ufw active without allow/route rules for ${bridge_if}")
+  fi
+fi
+if command -v nft >/dev/null 2>&1; then
+  nft_coexist_conflicts="$(PYTHONDONTWRITEBYTECODE=1 python3 -B - \
+    "$nft_table" "$bridge_if" "$firewalld_active" "$ufw_active" <<'PY'
+import json, subprocess, sys
+
+own_table, bridge_if, fwd_s, ufw_s = sys.argv[1:5]
+fwd_active = fwd_s == "1"
+ufw_active = ufw_s == "1"
+
+proc = subprocess.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, check=False)
+if proc.returncode != 0 or not proc.stdout.strip():
+    sys.exit(0)
+try:
+    data = json.loads(proc.stdout)
+except json.JSONDecodeError:
+    sys.exit(0)
+
+entries = data.get("nftables", [])
+drop_chains = []
+rules_by_chain = {}
+for item in entries:
+    if "chain" in item:
+        c = item["chain"]
+        fam, tbl = c.get("family"), c.get("table")
+        if fam not in ("ip", "inet"):
+            continue
+        if fam == "inet" and tbl == own_table:
+            continue
+        if fwd_active and tbl == "firewalld":
+            continue
+        if ufw_active and fam == "ip" and tbl == "filter":
+            continue
+        if c.get("type") == "filter" and c.get("policy") == "drop" and c.get("hook") in ("input", "forward"):
+            drop_chains.append(c)
+    elif "rule" in item:
+        r = item["rule"]
+        rules_by_chain.setdefault((r.get("family"), r.get("table"), r.get("chain")), []).append(r)
+
+conflicts = []
+for c in drop_chains:
+    key = (c["family"], c["table"], c["name"])
+    rules = rules_by_chain.get(key, [])
+    has_exc = any(
+        r.get("comment", "").startswith("marklinux-waydroid-coexist")
+        or (f'"{bridge_if}"' in json.dumps(r.get("expr", [])) and '"accept"' in json.dumps(r.get("expr", [])))
+        for r in rules
+    )
+    if not has_exc:
+        conflicts.append(f"{c['family']} {c['table']} {c['name']} ({c['hook']} policy drop)")
+if conflicts:
+    print("; ".join(conflicts))
+PY
+)"
+  if [[ -n "$nft_coexist_conflicts" ]]; then
+    coexist_issues+=("$nft_coexist_conflicts")
+  fi
+fi
+if command -v iptables >/dev/null 2>&1 && (( ! ufw_active )); then
+  if iptables -t filter -S FORWARD 2>/dev/null | grep -qE '^-P FORWARD (DROP|REJECT)' \
+     && ! iptables -t filter -S FORWARD 2>/dev/null | grep -qE -- "-i ${bridge_if}.*ACCEPT"; then
+    coexist_issues+=("iptables filter FORWARD policy DROP without ${bridge_if} ACCEPT")
+  fi
+  if iptables -t filter -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)' \
+     && ! iptables -t filter -S INPUT 2>/dev/null | grep -qE -- "-i ${bridge_if}.*ACCEPT"; then
+    coexist_issues+=("iptables filter INPUT policy DROP without ${bridge_if} ACCEPT")
+  fi
+  if iptables -t filter -S DOCKER-USER >/dev/null 2>&1; then
+    du_rules="$(iptables -t filter -S DOCKER-USER 2>/dev/null || true)"
+    if ! grep -qE -- "-i ${bridge_if}.*ACCEPT" <<< "$du_rules" \
+       || ! grep -qE -- "-o ${bridge_if}.*ACCEPT" <<< "$du_rules"; then
+      coexist_issues+=("iptables filter DOCKER-USER lacks bidirectional coexistence rules for ${bridge_if}")
+    fi
+  fi
+fi
+
+# 8b. Systemd boot/resume persistence check (real Mark Linux systemd target only)
+if [[ -d /run/systemd/system && -f /etc/systemd/system/mark-waydroid-net.service ]] && command -v systemctl >/dev/null 2>&1; then
+  if systemctl is-enabled --quiet mark-waydroid-net.service 2>/dev/null; then
+    record "systemd_persistence" "PASS" "mark-waydroid-net.service enabled"
+  else
+    record "systemd_persistence" "FAIL" "mark-waydroid-net.service present but not enabled"
+  fi
+else
+  record "systemd_persistence" "SKIP" "systemd runtime or mark-waydroid-net.service absent in this environment"
+fi
+
+if (( ${#coexist_issues[@]} == 0 )); then
+  record "firewall_coexistence" "PASS" "no blocking coexisting drop policies detected"
+else
+  record "firewall_coexistence" "FAIL" "$(IFS='; '; echo "${coexist_issues[*]}")"
+fi
+
+# 9. Inside-container probes (only when Waydroid container is RUNNING)
+if (( container_running )) && command -v waydroid >/dev/null 2>&1; then
+  guest_ip="$(timeout 5 waydroid shell -- ip -4 -o addr show eth0 2>/dev/null | awk '{print $4; exit}' || true)"
+  if [[ -n "$guest_ip" ]]; then
+    record "guest_eth0_ip" "PASS" "eth0=${guest_ip}"
+  else
+    record "guest_eth0_ip" "FAIL" "Android eth0 has no IPv4 address (DHCP failed)"
+  fi
+
+  # Handle Android netd per-interface routing tables via `route get 1.1.1.1` + `table all default`.
+  guest_route_line="$(timeout 5 waydroid shell -- ip -4 route get 1.1.1.1 2>/dev/null | head -n1 || true)"
+  guest_gw="$(awk '{for (i=1; i<=NF; i++) if ($i == "via") {print $(i+1); exit}}' <<< "$guest_route_line")"
+  guest_dev="$(awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}' <<< "$guest_route_line")"
+  if [[ -z "$guest_gw" && -z "$guest_dev" ]]; then
+    guest_route_line="$(timeout 5 waydroid shell -- ip -4 route show table all default 2>/dev/null | head -n1 || true)"
+    guest_gw="$(awk '{for (i=1; i<=NF; i++) if ($i == "via") {print $(i+1); exit}}' <<< "$guest_route_line")"
+    guest_dev="$(awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}' <<< "$guest_route_line")"
+  fi
+  if [[ -n "$guest_gw" || -n "$guest_dev" ]]; then
+    record "guest_default_route" "PASS" "via=${guest_gw:-direct} dev=${guest_dev:-unknown}"
+  else
+    record "guest_default_route" "FAIL" "Android has no default IPv4 route (checked ip route get 1.1.1.1 and table all default)"
+  fi
+
+  probe_gw="${guest_gw:-$gateway}"
+  if [[ -n "$probe_gw" ]] && timeout 5 waydroid shell -- ping -c1 -W2 "$probe_gw" >/dev/null 2>&1; then
+    record "guest_gateway_ping" "PASS" "reachable ${probe_gw}"
+  else
+    record "guest_gateway_ping" "FAIL" "cannot ping gateway ${probe_gw:-unknown}"
+  fi
+
+  if timeout 6 waydroid shell -- ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then
+    record "guest_external_ipv4" "PASS" "reachable 1.1.1.1"
+  else
+    record "guest_external_ipv4" "FAIL" "cannot reach external IPv4 1.1.1.1 (NAT/forward/egress)"
+  fi
+
+  # Separate DNS query from ICMP (hosts/firewalls may block ICMP while DNS works)
+  if timeout 8 waydroid shell -- sh -c 'ping -c1 -W3 archlinux.org 2>&1 | grep -qiE "bytes from|PING archlinux.org \([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\)"'; then
+    record "guest_dns" "PASS" "resolved archlinux.org"
+  else
+    record "guest_dns" "FAIL" "DNS resolution failed for archlinux.org"
+  fi
+else
+  record "guest_container" "SKIP" "Waydroid container is not RUNNING"
+fi
+
+if [[ -n "$json_out" && -n "$results_tsv" ]]; then
+  mkdir -p "$(dirname -- "$json_out")"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$json_out" "$results_tsv" "$failures" "$skips" <<'PY'
+import json, pathlib, sys, time
+out = pathlib.Path(sys.argv[1])
+checks = []
+for line in pathlib.Path(sys.argv[2]).read_text(encoding="utf-8").splitlines():
+    layer, status, detail = line.split("\t", 2)
+    checks.append({"layer": layer, "status": status, "detail": detail})
+failures = int(sys.argv[3])
+skips = int(sys.argv[4])
+out.write_text(json.dumps({
+    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "overall": "FAIL" if failures > 0 else ("PARTIAL" if skips > 0 else "PASS"),
+    "failures": failures,
+    "skips": skips,
+    "checks": checks,
+}, indent=2) + "\n", encoding="utf-8")
+PY
+fi
+
+if (( failures == 0 )); then
+  echo "RESULT: PASS (failures=0, skips=${skips})"
+  exit 0
+fi
+echo "RESULT: FAIL (failures=${failures}, skips=${skips})"
+exit 1

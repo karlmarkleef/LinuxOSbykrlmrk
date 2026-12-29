@@ -1,8 +1,0 @@
-[Desktop Entry]
-Name=Mark Control Center
-Comment=Mark Linux quick settings
-Exec=mark-control-center
-Icon=preferences-desktop
-Terminal=false
-Type=Application
-Categories=Settings;System;

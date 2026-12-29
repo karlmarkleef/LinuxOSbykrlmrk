@@ -1,0 +1,1155 @@
+#!/usr/bin/env bash
+# Idempotent, non-destructive Waydroid networking manager for Mark Linux / MAI.
+#
+# Uses an egress-agnostic dedicated nftables table (`inet marklinux_waydroid`)
+# or tagged iptables rules plus non-destructive coexistence exceptions for
+# active firewalld / ufw / default-drop filter chains so user-managed firewall
+# rules are never flushed or duplicated. Dynamically detects host egress
+# (including policy-routed VPNs) and the bridge subnet. Defaults to read-only
+# `--check`.
+set -Eeuo pipefail
+
+mode="check"
+bridge_if="waydroid0"
+state_dir="/run/marklinux-waydroid-net"
+backup_dir="/var/lib/marklinux/waydroid-net-backup"
+nft_table="marklinux_waydroid"
+sysctl_conf="/etc/sysctl.d/90-marklinux-waydroid-net.conf"
+requested_backend="auto"
+json_out=""
+confirmed=0
+dry_run=0
+allow_sysctl_write=1
+restore_sysctl=0
+if_present=0
+reconcile_guest=0
+wait_secs=0
+override_egress=""
+override_subnet=""
+
+usage() {
+  cat <<'EOF'
+Usage: mark-waydroid-net-setup [--check|--apply|--rollback] [OPTIONS]
+  --check                  Read-only diagnostic (default)
+  --apply                  Ensure ip_forward, egress-agnostic NAT/forward/DHCP/DNS rules
+  --rollback               Remove only Mark Linux's dedicated/tagged rules
+  --bridge IFACE           Bridge interface name (default: waydroid0)
+  --egress IFACE           Override detected host egress interface (diagnostic)
+  --subnet CIDR            Override detected bridge IPv4 CIDR (e.g. 10.199.0.0/24)
+  --state-dir DIR          Runtime state/backup directory (for testing)
+  --nft-table NAME         Dedicated nftables table name (default: marklinux_waydroid)
+  --backend MODE           Firewall backend: auto|nftables|iptables (default: auto)
+  --wait SECS              Poll up to SECS for bridge link + IPv4 address (default: 0)
+  --if-present             In --apply mode, exit 0 cleanly if bridge is absent
+  --reconcile-guest        Non-destructively verify/renew Waydroid guest eth0 if RUNNING
+  --restore-sysctl         In --rollback mode, restore ip_forward even if sysctl.d sets it
+  --sysctl-conf PATH       Override sysctl.d drop-in path (for testing)
+  --no-sysctl              Skip sysctl write (for unprivileged/netns testing)
+  --dry-run                Print planned actions without applying changes
+  --yes                    Confirm mutating operations
+  --json-out FILE          Write structured JSON report to FILE
+EOF
+}
+
+require_opt_arg() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Option $1 requires a value" >&2
+    exit 2
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --check) mode="check"; shift ;;
+    --apply) mode="apply"; shift ;;
+    --rollback) mode="rollback"; shift ;;
+    --bridge) require_opt_arg "$@"; bridge_if="$2"; shift 2 ;;
+    --egress) require_opt_arg "$@"; override_egress="$2"; shift 2 ;;
+    --subnet) require_opt_arg "$@"; override_subnet="$2"; shift 2 ;;
+    --state-dir) require_opt_arg "$@"; state_dir="$2"; backup_dir="$2"; shift 2 ;;
+    --nft-table) require_opt_arg "$@"; nft_table="$2"; shift 2 ;;
+    --backend) require_opt_arg "$@"; requested_backend="$2"; shift 2 ;;
+    --wait) require_opt_arg "$@"; wait_secs="$2"; shift 2 ;;
+    --if-present) if_present=1; shift ;;
+    --reconcile-guest) reconcile_guest=1; shift ;;
+    --restore-sysctl) restore_sysctl=1; shift ;;
+    --sysctl-conf) require_opt_arg "$@"; sysctl_conf="$2"; shift 2 ;;
+    --no-sysctl) allow_sysctl_write=0; shift ;;
+    --dry-run) dry_run=1; shift ;;
+    --yes) confirmed=1; shift ;;
+    --json-out) require_opt_arg "$@"; json_out="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+# Validate identifiers strictly before passing to ip/nft/iptables/firewall-cmd/ufw.
+if [[ ! "$bridge_if" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]]; then
+  echo "Invalid bridge interface name: $bridge_if" >&2
+  exit 2
+fi
+if [[ ! "$nft_table" =~ ^[a-zA-Z0-9_]{1,48}$ ]]; then
+  echo "Invalid nftables table name: $nft_table" >&2
+  exit 2
+fi
+if [[ ! "$requested_backend" =~ ^(auto|nftables|iptables)$ ]]; then
+  echo "Invalid backend: $requested_backend (expected auto, nftables, or iptables)" >&2
+  exit 2
+fi
+if [[ ! "$wait_secs" =~ ^[0-9]+$ ]]; then
+  echo "Invalid --wait value: $wait_secs (expected non-negative integer)" >&2
+  exit 2
+fi
+if [[ -n "$override_egress" && ! "$override_egress" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]]; then
+  echo "Invalid egress interface name: $override_egress" >&2
+  exit 2
+fi
+if [[ -n "$override_subnet" && ! "$override_subnet" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]]; then
+  echo "Invalid IPv4 CIDR subnet: $override_subnet" >&2
+  exit 2
+fi
+
+detect_egress_if() {
+  if [[ -n "$override_egress" ]]; then
+    printf '%s\n' "$override_egress"
+    return 0
+  fi
+  local dev=""
+  # Prefer route lookup to a public IP so policy-routed VPNs (e.g. wg0/tun0) are detected.
+  dev="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+  if [[ -z "$dev" || "$dev" == "lo" ]]; then
+    dev="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+  fi
+  if [[ -n "$dev" ]]; then
+    printf '%s\n' "$dev"
+  fi
+}
+
+detect_bridge_cidr_and_gw() {
+  if [[ -n "$override_subnet" ]]; then
+    PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+import ipaddress, sys
+net = ipaddress.IPv4Network(sys.argv[1], strict=False)
+hosts = list(net.hosts())
+print(f"{net}\t{hosts[0] if hosts else net.network_address}")
+' "$override_subnet"
+    return $?
+  fi
+  local addr_cidr
+  addr_cidr="$(ip -4 -o addr show dev "$bridge_if" 2>/dev/null | awk '{print $4; exit}')"
+  if [[ -z "$addr_cidr" ]]; then
+    return 1
+  fi
+  PYTHONDONTWRITEBYTECODE=1 python3 -B -c '
+import ipaddress, sys
+iface = ipaddress.IPv4Interface(sys.argv[1])
+print(f"{iface.network}\t{iface.ip}")
+' "$addr_cidr"
+}
+
+ensure_bridge_up_if_present() {
+  local link_line flags
+  link_line="$(ip -o link show dev "$bridge_if" 2>/dev/null || true)"
+  [[ -n "$link_line" ]] || return 0
+  flags="${link_line#*<}"
+  flags="${flags%%>*}"
+  if [[ ",${flags}," != *",UP,"* ]]; then
+    if [[ "$mode" == "apply" ]] && (( ! dry_run && confirmed )); then
+      ip link set dev "$bridge_if" up
+      echo "[OK] Brought bridge ${bridge_if} UP"
+    elif [[ "$mode" == "apply" ]] && (( dry_run )); then
+      echo "DRY-RUN: ip link set dev ${bridge_if} up"
+    fi
+  fi
+}
+
+wait_for_bridge_ready() {
+  # Avoid stalling fresh boots when --if-present is set and the bridge interface does not exist yet.
+  if (( if_present )) && [[ -z "$override_subnet" ]] && ! ip link show dev "$bridge_if" >/dev/null 2>&1; then
+    return 1
+  fi
+  local max_steps=$((wait_secs * 2))
+  local step=0
+  local pair=""
+  while true; do
+    if [[ -z "$override_subnet" ]]; then
+      ensure_bridge_up_if_present
+    fi
+    if pair="$(detect_bridge_cidr_and_gw 2>/dev/null)" && [[ -n "$pair" ]]; then
+      subnet="${pair%%$'\t'*}"
+      gateway="${pair#*$'\t'}"
+      return 0
+    fi
+    if (( step >= max_steps )); then
+      return 1
+    fi
+    sleep 0.5
+    step=$((step + 1))
+  done
+}
+
+is_firewalld_active() {
+  command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null
+}
+
+is_ufw_active() {
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ufw 2>/dev/null; then
+    return 0
+  fi
+  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi '^Status: active'; then
+    return 0
+  fi
+  return 1
+}
+
+detect_firewall_managers() {
+  local mgrs=()
+  if is_firewalld_active; then
+    mgrs+=("firewalld")
+  fi
+  if is_ufw_active; then
+    mgrs+=("ufw")
+  fi
+  if (( ${#mgrs[@]} > 0 )); then
+    (IFS=,; echo "${mgrs[*]}")
+  else
+    echo "none"
+  fi
+}
+
+sysctl_conf_mandates_forward() {
+  [[ -f "$sysctl_conf" ]] && grep -qE '^[[:space:]]*net\.ipv4\.ip_forward[[:space:]]*=[[:space:]]*1([[:space:]]*(#.*)?)?$' "$sysctl_conf"
+}
+
+render_nft_ruleset() {
+  local subnet="$1"
+  cat <<EOF
+table inet ${nft_table} {
+  chain input {
+    type filter hook input priority filter - 5; policy accept;
+    iifname "${bridge_if}" udp dport { 53, 67, 68 } accept comment "marklinux-waydroid-dhcp-dns"
+    iifname "${bridge_if}" tcp dport 53 accept comment "marklinux-waydroid-dns-tcp"
+    iifname "${bridge_if}" icmp type echo-request accept comment "marklinux-waydroid-icmp"
+  }
+  chain forward {
+    type filter hook forward priority filter - 5; policy accept;
+    iifname "${bridge_if}" oifname != "${bridge_if}" ip saddr ${subnet} accept comment "marklinux-waydroid-fwd-out"
+    iifname != "${bridge_if}" oifname "${bridge_if}" ip daddr ${subnet} ct state established,related accept comment "marklinux-waydroid-fwd-in"
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr ${subnet} ip daddr != ${subnet} oifname != { "lo", "${bridge_if}" } masquerade comment "marklinux-waydroid-nat"
+  }
+}
+EOF
+}
+
+write_json_report() {
+  local status="$1"
+  local backend="$2"
+  local egress="$3"
+  local subnet="$4"
+  local gateway="$5"
+  local ip_fwd="$6"
+  local fw_mgr="$7"
+  local detail="$8"
+  if [[ -z "$json_out" ]]; then
+    return 0
+  fi
+  mkdir -p "$(dirname -- "$json_out")"
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$json_out" \
+    "$mode" "$status" "$backend" "$bridge_if" "$egress" "$subnet" "$gateway" \
+    "$ip_fwd" "$fw_mgr" "$nft_table" "$detail" <<'PY'
+import json, pathlib, sys, time
+out = pathlib.Path(sys.argv[1])
+doc = {
+    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "mode": sys.argv[2],
+    "status": sys.argv[3],
+    "firewall_backend": sys.argv[4],
+    "bridge_if": sys.argv[5],
+    "egress_if": sys.argv[6],
+    "subnet": sys.argv[7],
+    "gateway": sys.argv[8],
+    "ip_forward": sys.argv[9],
+    "active_firewall_managers": sys.argv[10],
+    "nft_table": sys.argv[11],
+    "detail": sys.argv[12],
+}
+out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+select_backend() {
+  if [[ "$requested_backend" == "nftables" ]]; then
+    if command -v nft >/dev/null 2>&1; then
+      echo "nftables"
+    else
+      echo "none"
+    fi
+    return 0
+  fi
+  if [[ "$requested_backend" == "iptables" ]]; then
+    if command -v iptables >/dev/null 2>&1; then
+      echo "iptables"
+    else
+      echo "none"
+    fi
+    return 0
+  fi
+  if command -v nft >/dev/null 2>&1; then
+    echo "nftables"
+  elif command -v iptables >/dev/null 2>&1; then
+    echo "iptables"
+  else
+    echo "none"
+  fi
+}
+
+nft_table_matches_exact() {
+  local subnet="$1"
+  local current count
+  current="$(nft list table inet "$nft_table" 2>/dev/null || true)"
+  [[ -n "$current" ]] || return 1
+  grep -Fq "iifname \"${bridge_if}\" udp dport { 53, 67, 68 } accept comment \"marklinux-waydroid-dhcp-dns\"" <<< "$current" || return 1
+  grep -Fq "iifname \"${bridge_if}\" tcp dport 53 accept comment \"marklinux-waydroid-dns-tcp\"" <<< "$current" || return 1
+  grep -Fq "iifname \"${bridge_if}\" icmp type echo-request accept comment \"marklinux-waydroid-icmp\"" <<< "$current" || return 1
+  grep -Fq "iifname \"${bridge_if}\" oifname != \"${bridge_if}\" ip saddr ${subnet} accept comment \"marklinux-waydroid-fwd-out\"" <<< "$current" || return 1
+  grep -Fq "iifname != \"${bridge_if}\" oifname \"${bridge_if}\" ip daddr ${subnet} ct state established,related accept comment \"marklinux-waydroid-fwd-in\"" <<< "$current" || return 1
+  grep -Fq "ip saddr ${subnet} ip daddr != ${subnet} oifname != { \"lo\", \"${bridge_if}\" } masquerade comment \"marklinux-waydroid-nat\"" <<< "$current" \
+    || grep -Fq "ip saddr ${subnet} ip daddr != ${subnet} oifname != { \"${bridge_if}\", \"lo\" } masquerade comment \"marklinux-waydroid-nat\"" <<< "$current" \
+    || return 1
+  count="$(grep -c 'comment "marklinux-waydroid-' <<< "$current" || true)"
+  [[ "$count" == "6" ]] || return 1
+  return 0
+}
+
+apply_nft_idempotent() {
+  local subnet="$1"
+  local tmp_file
+  if nft_table_matches_exact "$subnet"; then
+    echo "[OK] nftables table inet ${nft_table} already matches desired egress-agnostic rules (no duplicates created)"
+    return 0
+  fi
+  mkdir -p "$state_dir" "$backup_dir"
+  if nft list table inet "$nft_table" >/dev/null 2>&1; then
+    nft list table inet "$nft_table" > "$backup_dir/${nft_table}.nft.bak"
+  fi
+  tmp_file="$state_dir/${nft_table}.nft.new"
+  # Atomic replace of *only* our dedicated table — never flushes user rulesets!
+  {
+    if nft list table inet "$nft_table" >/dev/null 2>&1; then
+      printf 'delete table inet %s\n' "$nft_table"
+    fi
+    render_nft_ruleset "$subnet"
+  } > "$tmp_file"
+  if (( dry_run )); then
+    cat "$tmp_file"
+    rm -f "$tmp_file"
+    return 0
+  fi
+  nft -f "$tmp_file"
+  rm -f "$tmp_file"
+  echo "[OK] Applied dedicated egress-agnostic nftables table inet ${nft_table} atomically"
+}
+
+# Safe iptables tagged-rule pruner using Python shlex.split (never unquoted shell expansion).
+# Usage: iptables_prune_tagged <all|stale> <tag_prefix> <bridge_if> <subnet> <dry_run> <table:chain>...
+iptables_prune_tagged() {
+  local prune_mode="$1"
+  local tag_prefix="$2"
+  local br="$3"
+  local sub="$4"
+  local is_dry="$5"
+  shift 5
+  command -v iptables >/dev/null 2>&1 || return 0
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$prune_mode" "$tag_prefix" "$br" "$sub" "$is_dry" "$@" <<'PY'
+import shlex, subprocess, sys
+
+prune_mode, tag_prefix, bridge_if, subnet, dry_s = sys.argv[1:6]
+dry_run = dry_s == "1"
+targets = sys.argv[6:]
+
+
+def extract_comment(tokens: list[str]) -> str | None:
+    for i, tok in enumerate(tokens):
+        if tok == "--comment" and i + 1 < len(tokens):
+            return tokens[i + 1]
+    return None
+
+
+def rule_matches_current(table: str, chain: str, tokens: list[str]) -> bool:
+    if table == "nat" and chain == "POSTROUTING":
+        # -i is illegal in POSTROUTING; require egress-agnostic ! -o <bridge> -s <subnet> ! -d <subnet> -j MASQUERADE
+        if "-i" in tokens:
+            return False
+        if "-j" not in tokens or tokens[tokens.index("-j") + 1] != "MASQUERADE":
+            return False
+        return subnet in tokens and bridge_if in tokens and "!" in tokens
+    if table == "filter" and chain == "INPUT":
+        if "-i" not in tokens or "-s" in tokens:
+            return False
+        if tokens[tokens.index("-i") + 1] != bridge_if:
+            return False
+        if "-p" not in tokens:
+            return False
+        proto = tokens[tokens.index("-p") + 1]
+        if proto == "udp":
+            return "--dports" in tokens and "53,67,68" in tokens
+        if proto == "tcp":
+            return "--dport" in tokens and "53" in tokens
+        if proto == "icmp":
+            return "--icmp-type" in tokens and ("echo-request" in tokens or "8" in tokens)
+        return False
+    if table == "filter" and chain in ("FORWARD", "DOCKER-USER"):
+        if bridge_if not in tokens or subnet not in tokens:
+            return False
+        # Stale egress-pinned rules lacked negation on the opposite interface; require '!'
+        return "!" in tokens
+    return False
+
+
+for spec in targets:
+    table, chain = spec.split(":", 1)
+    proc = subprocess.run(
+        ["iptables", "-t", table, "-S", chain],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        continue
+    seen_canonical: set[tuple[str, ...]] = set()
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line.startswith(f"-A {chain} "):
+            continue
+        tokens = shlex.split(line)
+        comment = extract_comment(tokens)
+        if comment is None:
+            continue
+        if comment != tag_prefix and not comment.startswith(f"{tag_prefix}-"):
+            continue
+
+        should_delete = False
+        if prune_mode == "all":
+            should_delete = True
+        else:
+            key = tuple(tokens)
+            if key in seen_canonical or not rule_matches_current(table, chain, tokens):
+                should_delete = True
+            else:
+                seen_canonical.add(key)
+
+        if should_delete:
+            del_cmd = ["iptables", "-t", table, "-D", *tokens[1:]]
+            if dry_run:
+                print("DRY-RUN:", shlex.join(del_cmd))
+            else:
+                subprocess.run(del_cmd, capture_output=True, text=True, check=False)
+PY
+}
+
+iptables_rules_match_exact() {
+  local subnet="$1"
+  local tag="marklinux-waydroid"
+  command -v iptables >/dev/null 2>&1 || return 1
+  iptables -t filter -C INPUT -i "$bridge_if" -p udp -m multiport --dports 53,67,68 -m comment --comment "$tag" -j ACCEPT >/dev/null 2>&1 || return 1
+  iptables -t filter -C INPUT -i "$bridge_if" -p tcp --dport 53 -m comment --comment "$tag" -j ACCEPT >/dev/null 2>&1 || return 1
+  iptables -t filter -C INPUT -i "$bridge_if" -p icmp --icmp-type echo-request -m comment --comment "$tag" -j ACCEPT >/dev/null 2>&1 || return 1
+  iptables -t filter -C FORWARD -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$tag" -j ACCEPT >/dev/null 2>&1 || return 1
+  iptables -t filter -C FORWARD ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$tag" -j ACCEPT >/dev/null 2>&1 || return 1
+  iptables -t nat -C POSTROUTING ! -o "$bridge_if" -s "$subnet" ! -d "$subnet" -m comment --comment "$tag" -j MASQUERADE >/dev/null 2>&1 || return 1
+  # Verify no stale/illegal tagged rules remain in filter/nat chains.
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - "$tag" "$bridge_if" "$subnet" <<'PY'
+import shlex, subprocess, sys
+
+tag, bridge_if, subnet = sys.argv[1:4]
+expected = {
+    ("filter", "INPUT"): 3,
+    ("filter", "FORWARD"): 2,
+    ("nat", "POSTROUTING"): 1,
+}
+for (table, chain), want_count in expected.items():
+    proc = subprocess.run(
+        ["iptables", "-t", table, "-S", chain],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        sys.exit(1)
+    count = 0
+    for raw in proc.stdout.splitlines():
+        line = raw.strip()
+        if not line.startswith(f"-A {chain} "):
+            continue
+        tokens = shlex.split(line)
+        if "--comment" in tokens:
+            idx = tokens.index("--comment")
+            if idx + 1 < len(tokens) and tokens[idx + 1] == tag:
+                if table == "nat" and chain == "POSTROUTING" and "-i" in tokens:
+                    sys.exit(1)
+                count += 1
+    if count != want_count:
+        sys.exit(1)
+PY
+}
+
+apply_iptables_idempotent() {
+  local subnet="$1"
+  local tag="marklinux-waydroid"
+  if iptables_rules_match_exact "$subnet"; then
+    echo "[OK] iptables rules tagged '${tag}' already match desired egress-agnostic rules"
+    return 0
+  fi
+  if (( dry_run )); then
+    echo "DRY-RUN: ensure egress-agnostic iptables rules tagged '${tag}' for ${bridge_if} (${subnet})"
+    iptables_prune_tagged "stale" "$tag" "$bridge_if" "$subnet" "1" "filter:INPUT" "filter:FORWARD" "nat:POSTROUTING"
+    return 0
+  fi
+  # Prune stale/duplicate tagged rules safely via Python shlex.split before ensuring desired set.
+  iptables_prune_tagged "stale" "$tag" "$bridge_if" "$subnet" "0" "filter:INPUT" "filter:FORWARD" "nat:POSTROUTING"
+  iptables -t filter -C INPUT -i "$bridge_if" -p udp -m multiport --dports 53,67,68 -m comment --comment "$tag" -j ACCEPT 2>/dev/null || \
+    iptables -t filter -I INPUT 1 -i "$bridge_if" -p udp -m multiport --dports 53,67,68 -m comment --comment "$tag" -j ACCEPT
+  iptables -t filter -C INPUT -i "$bridge_if" -p tcp --dport 53 -m comment --comment "$tag" -j ACCEPT 2>/dev/null || \
+    iptables -t filter -I INPUT 1 -i "$bridge_if" -p tcp --dport 53 -m comment --comment "$tag" -j ACCEPT
+  iptables -t filter -C INPUT -i "$bridge_if" -p icmp --icmp-type echo-request -m comment --comment "$tag" -j ACCEPT 2>/dev/null || \
+    iptables -t filter -I INPUT 1 -i "$bridge_if" -p icmp --icmp-type echo-request -m comment --comment "$tag" -j ACCEPT
+  iptables -t filter -C FORWARD -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$tag" -j ACCEPT 2>/dev/null || \
+    iptables -t filter -I FORWARD 1 -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$tag" -j ACCEPT
+  iptables -t filter -C FORWARD ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$tag" -j ACCEPT 2>/dev/null || \
+    iptables -t filter -I FORWARD 1 ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$tag" -j ACCEPT
+  iptables -t nat -C POSTROUTING ! -o "$bridge_if" -s "$subnet" ! -d "$subnet" -m comment --comment "$tag" -j MASQUERADE 2>/dev/null || \
+    iptables -t nat -A POSTROUTING ! -o "$bridge_if" -s "$subnet" ! -d "$subnet" -m comment --comment "$tag" -j MASQUERADE
+  echo "[OK] Ensured idempotent egress-agnostic iptables rules tagged '${tag}'"
+}
+
+# Coexistence helper for nftables base filter chains with policy drop (e.g. Arch inet filter,
+# user_fw, or ip filter when iptables CLI is absent).
+# Modes: check | apply | rollback
+manage_nft_drop_coexistence() {
+  local action="$1"
+  local subnet="$2"
+  local skip_firewalld="$3"
+  local skip_ufw="$4"
+  local skip_ip_filter="$5"
+  command -v nft >/dev/null 2>&1 || return 0
+  PYTHONDONTWRITEBYTECODE=1 python3 -B - \
+    "$action" "$nft_table" "$bridge_if" "$subnet" "$dry_run" \
+    "$skip_firewalld" "$skip_ufw" "$skip_ip_filter" <<'PY'
+import json, subprocess, sys
+
+action, own_table, bridge_if, subnet, dry_s, skip_fwd_s, skip_ufw_s, skip_ipf_s = sys.argv[1:9]
+dry_run = dry_s == "1"
+skip_firewalld = skip_fwd_s == "1"
+skip_ufw = skip_ufw_s == "1"
+skip_ip_filter = skip_ipf_s == "1"
+
+COEXIST_PREFIX = "marklinux-waydroid-coexist"
+
+proc = subprocess.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, check=False)
+if proc.returncode != 0 or not proc.stdout.strip():
+    sys.exit(0)
+
+try:
+    ruleset = json.loads(proc.stdout)
+except json.JSONDecodeError:
+    sys.exit(0)
+
+entries = ruleset.get("nftables", [])
+
+if action == "rollback":
+    deletes: list[str] = []
+    for item in entries:
+        rule = item.get("rule")
+        if not rule:
+            continue
+        comment = rule.get("comment", "")
+        if comment == COEXIST_PREFIX or comment.startswith(f"{COEXIST_PREFIX}-"):
+            deletes.append(
+                f"delete rule {rule['family']} {rule['table']} {rule['chain']} handle {rule['handle']}"
+            )
+    if not deletes:
+        sys.exit(0)
+    script = "\n".join(deletes) + "\n"
+    if dry_run:
+        print("DRY-RUN coexistence rollback:\n" + script, end="")
+        sys.exit(0)
+    res = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True, check=False)
+    if res.returncode != 0:
+        print(f"[WARN] Failed removing nft coexist rules: {res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    print(f"[OK] Removed {len(deletes)} tagged coexistence rule(s) from coexisting nftables chains")
+    sys.exit(0)
+
+# Collect drop-policy base filter chains on input/forward in ip/inet tables outside our own table.
+drop_chains: list[dict] = []
+rules_by_chain: dict[tuple[str, str, str], list[dict]] = {}
+for item in entries:
+    if "chain" in item:
+        c = item["chain"]
+        fam = c.get("family")
+        tbl = c.get("table")
+        if fam not in ("ip", "inet"):
+            continue
+        if fam == "inet" and tbl == own_table:
+            continue
+        if skip_firewalld and tbl == "firewalld":
+            continue
+        if skip_ufw and fam == "ip" and tbl == "filter":
+            continue
+        if skip_ip_filter and fam == "ip" and tbl == "filter":
+            continue
+        if c.get("type") == "filter" and c.get("policy") == "drop" and c.get("hook") in ("input", "forward"):
+            drop_chains.append(c)
+    elif "rule" in item:
+        r = item["rule"]
+        key = (r.get("family", ""), r.get("table", ""), r.get("chain", ""))
+        rules_by_chain.setdefault(key, []).append(r)
+
+
+def desired_for_hook(hook: str) -> list[tuple[str, str]]:
+    if hook == "input":
+        return [
+            (
+                f"{COEXIST_PREFIX}-dhcp-dns",
+                f'iifname "{bridge_if}" udp dport {{ 53, 67, 68 }} accept comment "{COEXIST_PREFIX}-dhcp-dns"',
+            ),
+            (
+                f"{COEXIST_PREFIX}-dns-tcp",
+                f'iifname "{bridge_if}" tcp dport 53 accept comment "{COEXIST_PREFIX}-dns-tcp"',
+            ),
+            (
+                f"{COEXIST_PREFIX}-icmp",
+                f'iifname "{bridge_if}" icmp type echo-request accept comment "{COEXIST_PREFIX}-icmp"',
+            ),
+        ]
+    return [
+        (
+            f"{COEXIST_PREFIX}-fwd-out",
+            f'iifname "{bridge_if}" oifname != "{bridge_if}" ip saddr {subnet} accept comment "{COEXIST_PREFIX}-fwd-out"',
+        ),
+        (
+            f"{COEXIST_PREFIX}-fwd-in",
+            f'iifname != "{bridge_if}" oifname "{bridge_if}" ip daddr {subnet} ct state established,related accept comment "{COEXIST_PREFIX}-fwd-in"',
+        ),
+    ]
+
+
+missing_chains: list[str] = []
+tx_lines: list[str] = []
+touched_chains: list[str] = []
+
+for chain_obj in drop_chains:
+    fam = chain_obj["family"]
+    tbl = chain_obj["table"]
+    cname = chain_obj["name"]
+    hook = chain_obj["hook"]
+    desired = desired_for_hook(hook)
+
+    existing_rules = rules_by_chain.get((fam, tbl, cname), [])
+    tagged_handles = [
+        r["handle"]
+        for r in existing_rules
+        if r.get("comment", "").startswith(f"{COEXIST_PREFIX}-")
+    ]
+    chain_txt_proc = subprocess.run(
+        ["nft", "list", "chain", fam, tbl, cname],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    chain_txt = chain_txt_proc.stdout if chain_txt_proc.returncode == 0 else ""
+
+    exact = (len(tagged_handles) == len(desired)) and all(rule_expr in chain_txt for _, rule_expr in desired)
+    if exact:
+        continue
+
+    if action == "check":
+        missing_chains.append(f"{fam} {tbl} {cname} ({hook})")
+        continue
+
+    for handle in tagged_handles:
+        tx_lines.append(f"delete rule {fam} {tbl} {cname} handle {handle}")
+    # Insert in reverse order so final chain order matches desired list order at top of chain.
+    for _, rule_expr in reversed(desired):
+        tx_lines.append(f"insert rule {fam} {tbl} {cname} {rule_expr}")
+    touched_chains.append(f"{fam} {tbl} {cname}")
+
+if action == "check":
+    if missing_chains:
+        print("unhandled policy-drop chain(s): " + ", ".join(missing_chains))
+        sys.exit(1)
+    sys.exit(0)
+
+if not tx_lines:
+    sys.exit(0)
+
+script = "\n".join(tx_lines) + "\n"
+if dry_run:
+    print("DRY-RUN coexistence nftables rules:\n" + script, end="")
+    sys.exit(0)
+
+res = subprocess.run(["nft", "-f", "-"], input=script, text=True, capture_output=True, check=False)
+if res.returncode != 0:
+    print(f"Failed applying nft coexistence rules: {res.stderr.strip()}", file=sys.stderr)
+    sys.exit(1)
+print("[OK] Added idempotent tagged coexistence rules to policy-drop chain(s): " + ", ".join(touched_chains))
+PY
+}
+
+# Detect whether iptables ip filter INPUT/FORWARD is default-drop or Docker-managed.
+iptables_ip_filter_needs_coexist() {
+  command -v iptables >/dev/null 2>&1 || return 1
+  local fwd_s in_s
+  fwd_s="$(iptables -t filter -S FORWARD 2>/dev/null || true)"
+  in_s="$(iptables -t filter -S INPUT 2>/dev/null || true)"
+  if grep -qE '^-P FORWARD (DROP|REJECT)' <<< "$fwd_s" \
+     || grep -qE '^-P INPUT (DROP|REJECT)' <<< "$in_s" \
+     || iptables -t filter -S DOCKER-USER >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+apply_coexistence_rules() {
+  local backend="$1"
+  local subnet="$2"
+  local fw_active=0
+  local ufw_active=0
+  local ipt_ip_filter_handled=0
+
+  if is_firewalld_active && command -v firewall-cmd >/dev/null 2>&1; then
+    fw_active=1
+    if firewall-cmd --zone=trusted --query-interface="$bridge_if" >/dev/null 2>&1; then
+      echo "[OK] firewalld trusted zone already contains ${bridge_if}"
+    elif (( dry_run )); then
+      echo "DRY-RUN: firewall-cmd --zone=trusted --add-interface=${bridge_if}"
+    else
+      mkdir -p "$backup_dir"
+      firewall-cmd --zone=trusted --add-interface="$bridge_if" >/dev/null
+      firewall-cmd --permanent --zone=trusted --add-interface="$bridge_if" >/dev/null 2>&1 || true
+      printf '%s\n' "$bridge_if" > "$backup_dir/coexist_firewalld_trusted"
+      echo "[OK] Added ${bridge_if} to firewalld trusted zone"
+    fi
+  fi
+
+  if is_ufw_active && command -v ufw >/dev/null 2>&1; then
+    ufw_active=1
+    if (( dry_run )); then
+      echo "DRY-RUN: ufw allow in on ${bridge_if} (ports 53,67,68) + ufw route allow in on ${bridge_if} from ${subnet}"
+    else
+      mkdir -p "$backup_dir"
+      ufw allow in on "$bridge_if" to any port 53 comment "marklinux-waydroid" >/dev/null 2>&1 || true
+      ufw allow in on "$bridge_if" to any port 67 proto udp comment "marklinux-waydroid" >/dev/null 2>&1 || true
+      ufw allow in on "$bridge_if" to any port 68 proto udp comment "marklinux-waydroid" >/dev/null 2>&1 || true
+      ufw route allow in on "$bridge_if" from "$subnet" comment "marklinux-waydroid" >/dev/null 2>&1 || true
+      cat > "$backup_dir/coexist_ufw" <<EOF
+${bridge_if}
+${subnet}
+EOF
+      echo "[OK] Ensured idempotent ufw allow/route rules for ${bridge_if} (${subnet})"
+    fi
+  fi
+
+  # Handle Docker's DOCKER-USER chain regardless of nftables/iptables backend when ufw isn't owning iptables.
+  if (( ! ufw_active )) && iptables -t filter -S DOCKER-USER >/dev/null 2>&1; then
+    local ctag="marklinux-waydroid-coexist"
+    if (( dry_run )); then
+      echo "DRY-RUN: add tagged DOCKER-USER coexistence rules (${ctag}) for ${bridge_if} (${subnet})"
+    else
+      iptables_prune_tagged "stale" "$ctag" "$bridge_if" "$subnet" "0" "filter:DOCKER-USER"
+      iptables -t filter -C DOCKER-USER -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+        iptables -t filter -I DOCKER-USER 1 -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$ctag" -j ACCEPT
+      iptables -t filter -C DOCKER-USER ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+        iptables -t filter -I DOCKER-USER 1 ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ctag" -j ACCEPT
+      echo "[OK] Ensured idempotent DOCKER-USER coexistence rules (${ctag})"
+    fi
+  fi
+
+  # When nftables is primary backend, check for active iptables default-drop INPUT/FORWARD
+  # (when ufw is not already managing iptables).
+  if [[ "$backend" == "nftables" ]] && (( ! ufw_active )) && iptables_ip_filter_needs_coexist; then
+    ipt_ip_filter_handled=1
+    local ctag="marklinux-waydroid-coexist"
+    if (( dry_run )); then
+      echo "DRY-RUN: add tagged iptables coexistence rules (${ctag}) for ${bridge_if} (${subnet})"
+    else
+      iptables_prune_tagged "stale" "$ctag" "$bridge_if" "$subnet" "0" "filter:INPUT" "filter:FORWARD"
+      if iptables -t filter -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)'; then
+        iptables -t filter -C INPUT -i "$bridge_if" -p udp -m multiport --dports 53,67,68 -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+          iptables -t filter -I INPUT 1 -i "$bridge_if" -p udp -m multiport --dports 53,67,68 -m comment --comment "$ctag" -j ACCEPT
+        iptables -t filter -C INPUT -i "$bridge_if" -p tcp --dport 53 -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+          iptables -t filter -I INPUT 1 -i "$bridge_if" -p tcp --dport 53 -m comment --comment "$ctag" -j ACCEPT
+        iptables -t filter -C INPUT -i "$bridge_if" -p icmp --icmp-type echo-request -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+          iptables -t filter -I INPUT 1 -i "$bridge_if" -p icmp --icmp-type echo-request -m comment --comment "$ctag" -j ACCEPT
+      fi
+      if iptables -t filter -S FORWARD 2>/dev/null | grep -qE '^-P FORWARD (DROP|REJECT)'; then
+        iptables -t filter -C FORWARD -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+          iptables -t filter -I FORWARD 1 -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$ctag" -j ACCEPT
+        iptables -t filter -C FORWARD ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ctag" -j ACCEPT 2>/dev/null || \
+          iptables -t filter -I FORWARD 1 ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ctag" -j ACCEPT
+      fi
+      echo "[OK] Ensured idempotent iptables coexistence rules (${ctag})"
+    fi
+  fi
+
+  # Handle any remaining nftables base filter chains with policy drop (e.g. Arch inet filter or user_fw).
+  if [[ "$backend" == "nftables" ]]; then
+    manage_nft_drop_coexistence "apply" "$subnet" "$fw_active" "$ufw_active" "$ipt_ip_filter_handled"
+  fi
+}
+
+check_coexistence_rules() {
+  local backend="$1"
+  local subnet="$2"
+  local fw_active=0
+  local ufw_active=0
+  local ipt_ip_filter_handled=0
+  local issues=()
+
+  if is_firewalld_active && command -v firewall-cmd >/dev/null 2>&1; then
+    fw_active=1
+    if ! firewall-cmd --zone=trusted --query-interface="$bridge_if" >/dev/null 2>&1; then
+      issues+=("firewalld active without ${bridge_if} in trusted zone")
+    fi
+  fi
+
+  if is_ufw_active && command -v ufw >/dev/null 2>&1; then
+    ufw_active=1
+    local ufw_out
+    ufw_out="$(ufw status 2>/dev/null || true)"
+    if ! grep -q "$bridge_if" <<< "$ufw_out"; then
+      issues+=("ufw active without allow/route rules for ${bridge_if}")
+    fi
+  fi
+
+  if (( ! ufw_active )) && iptables -t filter -S DOCKER-USER >/dev/null 2>&1; then
+    local ctag="marklinux-waydroid-coexist"
+    if ! iptables -t filter -C DOCKER-USER -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$ctag" -j ACCEPT >/dev/null 2>&1 \
+       || ! iptables -t filter -C DOCKER-USER ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ctag" -j ACCEPT >/dev/null 2>&1; then
+      issues+=("iptables filter DOCKER-USER lacks bidirectional coexistence rules for ${bridge_if}")
+    fi
+  fi
+
+  if [[ "$backend" == "nftables" ]] && (( ! ufw_active )) && iptables_ip_filter_needs_coexist; then
+    ipt_ip_filter_handled=1
+    local ctag="marklinux-waydroid-coexist"
+    if iptables -t filter -S FORWARD 2>/dev/null | grep -qE '^-P FORWARD (DROP|REJECT)'; then
+      if ! iptables -t filter -C FORWARD -i "$bridge_if" ! -o "$bridge_if" -s "$subnet" -m comment --comment "$ctag" -j ACCEPT >/dev/null 2>&1 \
+         || ! iptables -t filter -C FORWARD ! -i "$bridge_if" -o "$bridge_if" -d "$subnet" -m conntrack --ctstate ESTABLISHED,RELATED -m comment --comment "$ctag" -j ACCEPT >/dev/null 2>&1; then
+        issues+=("iptables filter FORWARD policy DROP lacks coexistence rule for ${bridge_if}")
+      fi
+    fi
+    if iptables -t filter -S INPUT 2>/dev/null | grep -qE '^-P INPUT (DROP|REJECT)'; then
+      if ! iptables -t filter -C INPUT -i "$bridge_if" -p udp -m multiport --dports 53,67,68 -m comment --comment "$ctag" -j ACCEPT >/dev/null 2>&1 \
+         || ! iptables -t filter -C INPUT -i "$bridge_if" -p tcp --dport 53 -m comment --comment "$ctag" -j ACCEPT >/dev/null 2>&1; then
+        issues+=("iptables filter INPUT policy DROP lacks coexistence rule for ${bridge_if}")
+      fi
+    fi
+  fi
+
+  if [[ "$backend" == "nftables" ]]; then
+    local nft_msg
+    if ! nft_msg="$(manage_nft_drop_coexistence "check" "$subnet" "$fw_active" "$ufw_active" "$ipt_ip_filter_handled")"; then
+      issues+=("${nft_msg:-coexisting policy-drop nftables chain lacks exceptions}")
+    fi
+  fi
+
+  if (( ${#issues[@]} > 0 )); then
+    (IFS="; "; echo "${issues[*]}")
+    return 1
+  fi
+  return 0
+}
+
+rollback_rules() {
+  local backend="$1"
+  local state_file="$backup_dir/ip_forward.prev"
+
+  # 1. Remove dedicated nftables table if nft is available.
+  if [[ "$backend" == "nftables" ]]; then
+    if nft list table inet "$nft_table" >/dev/null 2>&1; then
+      if (( dry_run )); then
+        echo "DRY-RUN: delete table inet ${nft_table}"
+      else
+        nft delete table inet "$nft_table"
+        echo "[OK] Removed dedicated nftables table inet ${nft_table}"
+      fi
+    else
+      echo "[OK] nftables table inet ${nft_table} already absent"
+    fi
+    # Remove ONLY our tagged coexistence rules from user/system policy-drop chains (preserves user firewall 100%).
+    manage_nft_drop_coexistence "rollback" "" "0" "0" "0" || true
+  fi
+
+  # 2. Remove Mark Linux tagged iptables rules (both primary & coexistence) safely via Python shlex.split.
+  if command -v iptables >/dev/null 2>&1; then
+    iptables_prune_tagged "all" "marklinux-waydroid" "$bridge_if" "" "$dry_run" \
+      "filter:INPUT" "filter:FORWARD" "filter:DOCKER-USER" "nat:POSTROUTING"
+    if [[ "$backend" == "iptables" ]]; then
+      echo "[OK] Removed iptables rules tagged 'marklinux-waydroid'"
+    fi
+  fi
+
+  # 3. Revert firewalld/ufw coexistence exceptions ONLY if we added them.
+  if [[ -f "$backup_dir/coexist_firewalld_trusted" ]] && command -v firewall-cmd >/dev/null 2>&1; then
+    local saved_if
+    saved_if="$(cat "$backup_dir/coexist_firewalld_trusted" 2>/dev/null || true)"
+    if [[ -n "$saved_if" ]]; then
+      if (( dry_run )); then
+        echo "DRY-RUN: firewall-cmd --zone=trusted --remove-interface=${saved_if}"
+      else
+        firewall-cmd --zone=trusted --remove-interface="$saved_if" >/dev/null 2>&1 || true
+        firewall-cmd --permanent --zone=trusted --remove-interface="$saved_if" >/dev/null 2>&1 || true
+        rm -f "$backup_dir/coexist_firewalld_trusted"
+        echo "[OK] Removed ${saved_if} from firewalld trusted zone"
+      fi
+    fi
+  fi
+
+  if [[ -f "$backup_dir/coexist_ufw" ]] && command -v ufw >/dev/null 2>&1; then
+    local saved_br saved_sub
+    saved_br="$(sed -n '1p' "$backup_dir/coexist_ufw" 2>/dev/null || true)"
+    saved_sub="$(sed -n '2p' "$backup_dir/coexist_ufw" 2>/dev/null || true)"
+    if [[ -n "$saved_br" ]]; then
+      if (( dry_run )); then
+        echo "DRY-RUN: ufw delete allow/route rules for ${saved_br}"
+      else
+        ufw --force delete allow in on "$saved_br" to any port 53 >/dev/null 2>&1 || true
+        ufw --force delete allow in on "$saved_br" to any port 67 proto udp >/dev/null 2>&1 || true
+        ufw --force delete allow in on "$saved_br" to any port 68 proto udp >/dev/null 2>&1 || true
+        if [[ -n "$saved_sub" ]]; then
+          ufw --force delete route allow in on "$saved_br" from "$saved_sub" >/dev/null 2>&1 || true
+        fi
+        rm -f "$backup_dir/coexist_ufw"
+        echo "[OK] Removed ufw coexistence rules for ${saved_br}"
+      fi
+    fi
+  fi
+
+  # 4. Only restore ip_forward when persistent sysctl.d does NOT mandate it (or --restore-sysctl is given).
+  if (( allow_sysctl_write )) && [[ -f "$state_file" ]] && (( ! dry_run )); then
+    if (( restore_sysctl )) || ! sysctl_conf_mandates_forward; then
+      local prev
+      prev="$(cat "$state_file")"
+      if [[ "$prev" == "0" || "$prev" == "1" ]]; then
+        sysctl -w "net.ipv4.ip_forward=${prev}" >/dev/null
+        echo "[OK] Restored net.ipv4.ip_forward=${prev}"
+      fi
+      rm -f "$state_file"
+    else
+      echo "[INFO] Preserving net.ipv4.ip_forward=1 as mandated by ${sysctl_conf} (use --restore-sysctl to override)"
+    fi
+  fi
+}
+
+is_waydroid_container_running() {
+  if command -v lxc-info >/dev/null 2>&1; then
+    local st
+    st="$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -s 2>/dev/null | awk '/^State:/ {print $2; exit}' || true)"
+    if [[ "$st" == "RUNNING" ]]; then
+      return 0
+    elif [[ "$st" == "STOPPED" || "$st" == "FROZEN" ]]; then
+      return 1
+    fi
+  fi
+  if command -v waydroid >/dev/null 2>&1; then
+    timeout 5 waydroid status 2>/dev/null | grep -qi 'Container:.*RUNNING'
+    return $?
+  fi
+  return 1
+}
+
+check_host_dnsmasq_listener() {
+  local gw="$1"
+  if ! command -v ss >/dev/null 2>&1; then
+    return 0
+  fi
+  local udp_addrs tcp_addrs gw_re br_re has_dns=0 has_dhcp=0
+  udp_addrs="$(ss -H -ulnp 2>/dev/null | awk '{print $4}' || true)"
+  tcp_addrs="$(ss -H -tlnp 2>/dev/null | awk '{print $4}' || true)"
+  gw_re="${gw//./\\.}"
+  br_re="${bridge_if//./\\.}"
+  if grep -Eq "^(${gw_re}|0\.0\.0\.0|\*)(%${br_re})?:53$" <<< "$udp_addrs" \
+     || grep -Eq "^(${gw_re}|0\.0\.0\.0|\*)(%${br_re})?:53$" <<< "$tcp_addrs"; then
+    has_dns=1
+  fi
+  if grep -Eq "^(${gw_re}|0\.0\.0\.0|\*)(%${br_re})?:67$" <<< "$udp_addrs"; then
+    has_dhcp=1
+  fi
+  if (( has_dns && has_dhcp )); then
+    echo "[OK] Host dnsmasq sockets listening for ${bridge_if} (${gw}:53 and :67)"
+  else
+    echo "[WARN] Host dnsmasq listener incomplete on ${bridge_if} (${gw}; dns=${has_dns}, dhcp=${has_dhcp})"
+  fi
+}
+
+guest_eth0_healthy() {
+  local g_ip g_route g_dns
+  g_ip="$(timeout 5 waydroid shell -- ip -4 -o addr show eth0 2>/dev/null | awk '{print $4; exit}' || true)"
+  [[ -n "$g_ip" ]] || return 1
+
+  # Android netd places per-interface default routes in custom tables; probe route get + table all.
+  g_route="$(timeout 5 waydroid shell -- ip -4 route get 1.1.1.1 2>/dev/null || true)"
+  if ! grep -qE '(^|[[:space:]])(via|dev)[[:space:]]' <<< "$g_route"; then
+    g_route="$(timeout 5 waydroid shell -- ip -4 route show table all default 2>/dev/null || true)"
+    grep -q 'default' <<< "$g_route" || return 1
+  fi
+
+  g_dns="$(timeout 5 waydroid shell -- getprop net.dns1 2>/dev/null | tr -d '\r\n' || true)"
+  if [[ -z "$g_dns" ]]; then
+    g_dns="$(timeout 5 waydroid shell -- getprop net.eth0.dns1 2>/dev/null | tr -d '\r\n' || true)"
+  fi
+  if [[ -z "$g_dns" ]]; then
+    g_dns="$(timeout 5 waydroid shell -- getprop dhcp.eth0.dns1 2>/dev/null | tr -d '\r\n' || true)"
+  fi
+  [[ "$g_dns" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  return 0
+}
+
+reconcile_guest_networking() {
+  local gw="$1"
+  if (( ! reconcile_guest || dry_run )); then
+    return 0
+  fi
+  if ! command -v waydroid >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! is_waydroid_container_running; then
+    echo "[INFO] Waydroid container is not RUNNING; skipping guest network reconciliation"
+    return 0
+  fi
+
+  check_host_dnsmasq_listener "$gw"
+
+  if guest_eth0_healthy; then
+    echo "[OK] Waydroid guest eth0 IPv4, default route, and DNS are healthy"
+    return 0
+  fi
+
+  echo "[INFO] Waydroid guest eth0 lacks IPv4/route/DNS; bouncing eth0 to trigger DHCP renewal..."
+  timeout 8 waydroid shell -- sh -c 'ip link set eth0 down && ip link set eth0 up' >/dev/null 2>&1 || true
+
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8; do
+    sleep 1
+    if guest_eth0_healthy; then
+      echo "[OK] Waydroid guest eth0 recovered after DHCP renewal (attempt ${attempt})"
+      return 0
+    fi
+  done
+  echo "[WARN] Waydroid guest eth0 still lacks full IPv4/route/DNS after bounce (host rules remain active)"
+  return 0
+}
+
+backend="$(select_backend)"
+fw_mgr="$(detect_firewall_managers)"
+egress="$(detect_egress_if || true)"
+ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown)"
+subnet=""
+gateway=""
+
+if [[ "$mode" == "rollback" ]]; then
+  if pair="$(detect_bridge_cidr_and_gw 2>/dev/null)"; then
+    subnet="${pair%%$'\t'*}"
+    gateway="${pair#*$'\t'}"
+  fi
+  if (( ! dry_run && ! confirmed )); then
+    echo "Refusing to modify firewall without --yes (or use --dry-run)." >&2
+    exit 2
+  fi
+  rollback_rules "$backend"
+  ip_fwd="$(sysctl -n net.ipv4.ip_forward 2>/dev/null || echo unknown)"
+  write_json_report "ROLLED_BACK" "$backend" "$egress" "$subnet" "$gateway" "$ip_fwd" "$fw_mgr" "rollback complete"
+  exit 0
+fi
+
+if [[ "$mode" == "check" ]]; then
+  wait_for_bridge_ready || true
+  status="PASS"
+  detail="all host networking checks satisfied"
+  coexist_err=""
+  if [[ -z "$egress" ]]; then
+    status="FAIL"
+    detail="no host IPv4 default route/egress interface detected"
+  elif [[ -z "$subnet" ]]; then
+    status="FAIL"
+    detail="bridge ${bridge_if} missing or has no IPv4 address"
+  elif [[ "$ip_fwd" != "1" ]]; then
+    status="FAIL"
+    detail="net.ipv4.ip_forward is ${ip_fwd} (expected 1)"
+  elif [[ "$backend" == "none" ]]; then
+    status="FAIL"
+    detail="neither nft nor iptables is installed"
+  elif [[ "$backend" == "nftables" ]] && ! nft_table_matches_exact "$subnet"; then
+    status="FAIL"
+    detail="nftables table inet ${nft_table} missing or incomplete for ${bridge_if} (${subnet})"
+  elif [[ "$backend" == "iptables" ]] && ! iptables_rules_match_exact "$subnet"; then
+    status="FAIL"
+    detail="iptables rules missing or incomplete for ${bridge_if} (${subnet})"
+  elif ! coexist_err="$(check_coexistence_rules "$backend" "$subnet")"; then
+    status="FAIL"
+    detail="firewall coexistence conflict: ${coexist_err}"
+  fi
+  echo "STATUS=${status} BACKEND=${backend} BRIDGE=${bridge_if} EGRESS=${egress:-none} SUBNET=${subnet:-none} GATEWAY=${gateway:-none} IP_FORWARD=${ip_fwd} FW_MANAGERS=${fw_mgr}"
+  echo "DETAIL=${detail}"
+  write_json_report "$status" "$backend" "$egress" "$subnet" "$gateway" "$ip_fwd" "$fw_mgr" "$detail"
+  [[ "$status" == "PASS" ]]
+  exit $?
+fi
+
+# mode == apply
+if (( ! dry_run && ! confirmed )); then
+  echo "Refusing to modify networking/firewall without --yes (or use --dry-run)." >&2
+  exit 2
+fi
+
+if ! wait_for_bridge_ready; then
+  if (( if_present )); then
+    echo "[INFO] Bridge ${bridge_if} is absent or has no IPv4 address; skipping apply (--if-present)"
+    write_json_report "SKIPPED" "$backend" "$egress" "" "" "$ip_fwd" "$fw_mgr" "bridge ${bridge_if} absent (--if-present)"
+    exit 0
+  fi
+  echo "Cannot apply: bridge ${bridge_if} missing or has no IPv4 address." >&2
+  write_json_report "FAIL" "$backend" "$egress" "" "" "$ip_fwd" "$fw_mgr" "missing bridge subnet"
+  exit 1
+fi
+
+if [[ "$backend" == "none" ]]; then
+  echo "Cannot apply: neither nft nor iptables is installed." >&2
+  write_json_report "FAIL" "none" "$egress" "$subnet" "$gateway" "$ip_fwd" "$fw_mgr" "no firewall tool"
+  exit 1
+fi
+
+if [[ -z "$egress" ]]; then
+  echo "[WARN] No host IPv4 default route detected right now; applying egress-agnostic rules so connectivity activates automatically when an uplink comes up."
+fi
+if [[ "$fw_mgr" != "none" ]]; then
+  echo "[INFO] Detected active firewall manager(s): ${fw_mgr}; configuring isolated table/tagged coexistence rules without flushing user rules."
+fi
+
+if (( allow_sysctl_write && ! dry_run )); then
+  mkdir -p "$backup_dir"
+  if [[ ! -f "$backup_dir/ip_forward.prev" && "$ip_fwd" =~ ^[01]$ ]]; then
+    printf '%s\n' "$ip_fwd" > "$backup_dir/ip_forward.prev"
+  fi
+  if [[ "$ip_fwd" != "1" ]]; then
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    ip_fwd="1"
+    echo "[OK] Enabled net.ipv4.ip_forward=1"
+  fi
+fi
+
+if [[ "$backend" == "nftables" ]]; then
+  apply_nft_idempotent "$subnet"
+else
+  apply_iptables_idempotent "$subnet"
+fi
+
+apply_coexistence_rules "$backend" "$subnet"
+reconcile_guest_networking "$gateway"
+
+write_json_report "PASS" "$backend" "$egress" "$subnet" "$gateway" "$ip_fwd" "$fw_mgr" "applied idempotently"
+exit 0

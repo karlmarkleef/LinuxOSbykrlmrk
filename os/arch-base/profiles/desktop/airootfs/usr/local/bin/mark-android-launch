@@ -1,131 +1,176 @@
 #!/usr/bin/env bash
-# mark-android-launch — Run Android apps on Mark Linux via Waydroid
+# mark-android-launch — Desktop entry point for Android applications via MAI
 # Keybind: Super+Shift+A
 #
-# Architecture (identical to ChromeOS Android subsystem):
-#   LXC container running full Android image (AOSP or LineageOS)
-#   Android renders via Wayland protocol → native window on Hyprland
-#   Each Android app appears as its own native Wayland window
-#   ARM apps run via binder-translated kernel + libndk-translation (ARM→x86)
-#   No hypervisor → near-zero overhead, same performance as ChromeOS
+# Architecture:
+#   LEOS Desktop (Hyprland)
+#     -> mark-android-launch -> mark-apk -> mai-package-service (on-demand user unit)
+#     -> Waydroid -> LXC Android userspace -> shared LEOS Linux kernel
 #
-# ChromeOS vs Waydroid comparison:
-#   ChromeOS  : ARC++ / ARCVM container → Wayland → Chrome OS compositor
-#   Mark Linux: Waydroid LXC container  → Wayland → Hyprland compositor
-#   Same concept, same performance tier.
+# All Android launch, full-UI, install, update, and diagnostics actions route
+# through the MAI package service rather than invoking raw Waydroid commands.
+# A missing Waydroid runtime fails with clear diagnostics and never blocks
+# desktop startup.
 
-set -euo pipefail
+set -Eeuo pipefail
 
 _has() { command -v "$1" &>/dev/null; }
 
-# --- Waydroid not installed ---
-if ! _has waydroid; then
-  notify-send -a "Mark Linux" -i dialog-warning \
-    "Android Apps" \
-    "Waydroid not installed.\n\nTo install:\n  sudo pacman -S waydroid\n  sudo waydroid init -s GAPPS\n  (requires internet)"
-
-  if _has foot; then
-    foot -- bash -c "
-      echo '=== Mark Linux — Android App Runtime Setup ==='
-      echo ''
-      echo 'Waydroid = Android in LXC container (like ChromeOS ARC++)'
-      echo ''
-      echo 'Install:'
-      echo '  sudo pacman -S waydroid'
-      echo ''
-      echo 'Initialize (choose one):'
-      echo '  sudo waydroid init                 # AOSP only (no Google Play)'
-      echo '  sudo waydroid init -s GAPPS        # With Google Play (MindTheGapps)'
-      echo ''
-      echo 'ARM app support (most Play Store apps are ARM):'
-      echo '  Install libndk-translation (AUR) for ARM→x86 translation'
-      echo '  Or use: waydroid-magisk + houdini-lib'
-      echo ''
-      read -p 'Install Waydroid now? [y/N] ' ans
-      [[ \"\$ans\" == [yY] ]] && sudo pacman -S --noconfirm waydroid
-      echo 'After install, run: sudo waydroid init -s GAPPS'
-      read -p 'Press Enter to close...'
-    "
+_notify() {
+  local icon="$1"
+  local title="$2"
+  local body="$3"
+  if _has notify-send; then
+    notify-send -a "Mark Linux" -i "$icon" "$title" "$body" || true
   fi
-  exit 0
-fi
+}
 
-# --- Detect screen resolution for DPI ---
-if _has hyprctl; then
-  read -r SCREEN_W SCREEN_H < <(
-    hyprctl monitors -j 2>/dev/null \
-    | python3 -c "
-import sys, json
-try:
-    m = json.load(sys.stdin)[0]
-    w = int(m['width'] / m.get('scale', 1))
-    h = int(m['height'] / m.get('scale', 1))
-    print(w, h)
-except Exception:
-    print('1920 1080')
-" 2>/dev/null || echo "1920 1080"
-  )
-else
-  SCREEN_W=1920; SCREEN_H=1080
-fi
-
-# --- Auto-configure resolution + DPI (once) ---
-_waydroid_prop_get() { waydroid prop get "$1" 2>/dev/null || true; }
-CURRENT_W=$(_waydroid_prop_get persist.waydroid.width)
-if [[ -z "$CURRENT_W" || "$CURRENT_W" == "0" ]]; then
-  if   [[ "$SCREEN_W" -ge 3840 ]]; then DPI=320
-  elif [[ "$SCREEN_W" -ge 2560 ]]; then DPI=280
-  elif [[ "$SCREEN_W" -ge 1920 ]]; then DPI=240
-  else DPI=200; fi
-
-  notify-send -a "Mark Linux" -i dialog-information \
-    "Android Apps" "Configuring for ${SCREEN_W}×${SCREEN_H} @ ${DPI} DPI…"
-
-  waydroid prop set persist.waydroid.width  "$SCREEN_W"
-  waydroid prop set persist.waydroid.height "$SCREEN_H"
-  waydroid prop set persist.waydroid.density "$DPI"
-  # ChromeOS-style: allow apps to use hardware codecs
-  waydroid prop set persist.waydroid.multi_windows true
-fi
-
-# --- Ensure kernel modules loaded ---
-if ! lsmod 2>/dev/null | grep -q binder_linux; then
-  sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" 2>/dev/null || true
-  sudo modprobe ashmem_linux 2>/dev/null || true
-fi
-
-# --- Start/resume session ---
-SESSION_STATUS=$(waydroid status 2>/dev/null || true)
-if ! echo "$SESSION_STATUS" | grep -q "Session.*running"; then
-  notify-send -a "Mark Linux" -i phone \
-    "Android Apps" "Starting Android…"
-  waydroid session start &
-  # Wait up to 20s
-  for i in $(seq 1 20); do
-    sleep 1
-    waydroid status 2>/dev/null | grep -q "Session.*running" && break
-  done
-fi
-
-# --- Launch mode ---
-if [[ "${1:-}" == "--app" && -n "${2:-}" ]]; then
-  # Launch specific app by package name: mark-android-launch --app com.example.app
-  shift
-  waydroid app launch "$1" &
-elif [[ "${1:-}" == "--install" && -n "${2:-}" ]]; then
-  # Install APK: mark-android-launch --install /path/to/app.apk
-  shift
-  waydroid app install "$1" && \
-    notify-send -a "Mark Linux" -i phone "Android Apps" "Installed: $1"
-else
-  # Default: show Android launcher (full UI like ChromeOS tablet mode)
-  if waydroid status 2>/dev/null | grep -q "Session.*running"; then
-    notify-send -a "Mark Linux" -i phone \
-      "Android Apps" "Android ready. Opening launcher…"
-    waydroid show-full-ui &
-  else
-    notify-send -a "Mark Linux" -i dialog-error \
-      "Android Apps" "Failed to start. Check:\n  journalctl -u waydroid-container\n  sudo waydroid init"
+_require_mai_client() {
+  if ! _has mark-apk; then
+    _notify dialog-error "Android Apps" \
+      "MAI Android package client (mark-apk) is not installed."
+    echo "MAI Android package client (mark-apk) is not installed." >&2
     exit 1
   fi
-fi
+}
+
+case "${1:-}" in
+  --app)
+    package_name="${2:-}"
+    if [[ -z "$package_name" || $# -ne 2 ]]; then
+      echo "Usage: mark-android-launch --app PACKAGE" >&2
+      exit 2
+    fi
+    _require_mai_client
+    if ! result="$(mark-apk launch "$package_name" 2>&1)"; then
+      _notify dialog-error "Android app launch request failed" "$result"
+      printf '%s\n' "$result" >&2
+      exit 1
+    fi
+    _notify phone "Android Apps" \
+      "Launch requested via MAI; Android process/window completion is unconfirmed."
+    printf '%s\n' "$result"
+    exit 0
+    ;;
+
+  --install)
+    apk_path="${2:-}"
+    if [[ -z "$apk_path" || $# -ne 2 ]]; then
+      echo "Usage: mark-android-launch --install APK (requires interactive permission review)" >&2
+      exit 2
+    fi
+    _require_mai_client
+    set +e
+    result="$(mark-apk install "$apk_path" 2>&1)"
+    rc=$?
+    set -e
+    if (( rc == 130 )); then
+      exit 130
+    fi
+    if (( rc != 0 )); then
+      _notify dialog-error "Android APK installation failed" "$result"
+      printf '%s\n' "$result" >&2
+      exit "$rc"
+    fi
+    _notify phone "Android Apps" \
+      "Android Package Manager confirmed installation."
+    printf '%s\n' "$result"
+    exit 0
+    ;;
+
+  --update)
+    apk_path="${2:-}"
+    if [[ -z "$apk_path" || $# -ne 2 ]]; then
+      echo "Usage: mark-android-launch --update APK (requires interactive permission review)" >&2
+      exit 2
+    fi
+    _require_mai_client
+    set +e
+    result="$(mark-apk update "$apk_path" 2>&1)"
+    rc=$?
+    set -e
+    if (( rc == 130 )); then
+      exit 130
+    fi
+    if (( rc != 0 )); then
+      _notify dialog-error "Android APK update failed" "$result"
+      printf '%s\n' "$result" >&2
+      exit "$rc"
+    fi
+    _notify phone "Android Apps" \
+      "Android Package Manager confirmed update."
+    printf '%s\n' "$result"
+    exit 0
+    ;;
+
+  --list)
+    if [[ $# -ne 1 ]]; then
+      echo "Usage: mark-android-launch --list" >&2
+      exit 2
+    fi
+    _require_mai_client
+    exec mark-apk list
+    ;;
+
+  --status)
+    if [[ $# -ne 1 ]]; then
+      echo "Usage: mark-android-launch --status" >&2
+      exit 2
+    fi
+    _require_mai_client
+    exec mark-apk status
+    ;;
+
+  --diagnostics)
+    if [[ $# -ne 1 ]]; then
+      echo "Usage: mark-android-launch --diagnostics" >&2
+      exit 2
+    fi
+    _require_mai_client
+    exec mark-apk diagnostics
+    ;;
+
+  ""|--full-ui)
+    if [[ $# -gt 1 ]]; then
+      echo "Usage: mark-android-launch [--full-ui | --app PACKAGE | --install APK | --update APK | --list | --status | --diagnostics]" >&2
+      exit 2
+    fi
+    _require_mai_client
+    if ! _has waydroid; then
+      msg=$'Waydroid runtime is not installed.\n\nTo enable Android apps (AOSP userspace over LXC):\n  sudo pacman -S waydroid\n  sudo waydroid init\n\nMAI desktop startup is unaffected when Waydroid is absent.'
+      _notify dialog-warning "Android Apps (MAI)" "$msg"
+      printf '%s\n' "$msg" >&2
+      exit 1
+    fi
+    if ! result="$(mark-apk show-full-ui 2>&1)"; then
+      _notify dialog-error "Android launcher request failed" \
+        "MAI could not open Android launcher. Check: journalctl --user -u mai-package-service.service"
+      printf '%s\n' "$result" >&2
+      exit 1
+    fi
+    _notify phone "Android Apps" \
+      "Full Android launcher requested via MAI; window creation is unconfirmed."
+    printf '%s\n' "$result"
+    exit 0
+    ;;
+
+  --help|-h)
+    cat <<'EOF'
+Usage:
+  mark-android-launch                     Request full Android launcher via MAI
+  mark-android-launch --app PACKAGE       Launch a registered Android app via MAI
+  mark-android-launch --install APK       Review and install a standalone APK via MAI
+  mark-android-launch --update APK        Review and update an installed APK via MAI
+  mark-android-launch --list              List PM-reconciled Android packages via MAI
+  mark-android-launch --status            Query MAI/Waydroid runtime status
+  mark-android-launch --diagnostics       Query structured MAI service diagnostics
+EOF
+    exit 0
+    ;;
+
+  *)
+    echo "Unknown option: $1" >&2
+    echo "Run 'mark-android-launch --help' for usage." >&2
+    exit 2
+    ;;
+esac

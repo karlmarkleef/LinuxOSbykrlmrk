@@ -3,7 +3,7 @@
 use crate::{AndroidNotification, NotificationBridgeError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tracing::{debug, error, info, warn};
+use tracing::info;
 
 /// Wayland notification daemon interface
 pub struct WaylandNotifier {

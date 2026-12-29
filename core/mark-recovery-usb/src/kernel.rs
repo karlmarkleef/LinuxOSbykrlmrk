@@ -671,7 +671,10 @@ fi
     if lib64_dir.exists() {
         if let Ok(entries) = fs::read_dir(&lib64_dir) {
             for entry in entries.flatten() {
-                eprintln!("DEBUG: lib64/ contains: {}", entry.file_name().display());
+                eprintln!(
+                    "DEBUG: lib64/ contains: {}",
+                    entry.file_name().to_string_lossy()
+                );
             }
         } else {
             eprintln!("DEBUG: Cannot read lib64/ directory");

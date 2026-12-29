@@ -12,3 +12,10 @@ path = "src/main.rs"
 [lib]
 name = "mark_apk_inspector"
 path = "src/lib.rs"
+
+[dependencies]
+flate2 = { workspace = true }
+sha2 = { workspace = true }
+ring = { workspace = true }
+rustls-webpki = { workspace = true }
+rustls-pki-types = { workspace = true }

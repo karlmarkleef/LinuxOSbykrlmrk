@@ -1,0 +1,910 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-26T03:45:00Z",
+  "project": "Mark Linux — MAI (Mark Android Integration)",
+  "validation_report_source": "builds/logs/native-arm-translation-validation.json",
+  "host_verification_environment": {
+    "cpu_vendor": "AuthenticAMD",
+    "cpu_model": "AMD Ryzen 5 5600X 6-Core Processor",
+    "cpu_family": 25,
+    "cpu_model_num": 33,
+    "cpu_stepping": 2,
+    "kernel": "6.18.54.1-microsoft-standard-WSL2",
+    "physical_intel_tested": false,
+    "bare_metal_waydroid_gui_tested": false
+  },
+  "translators": [
+    {
+      "variant": "libndk-13",
+      "backend": "libndk",
+      "cached_archive_path": "builds/arm-translation-cache/downloads/libndk-android13-68734c52.zip",
+      "upstream_url": "https://github.com/supremegamers/vendor_google_proprietary_ndk_translation-prebuilt/archive/68734c52556d3d7a6db34c603dd9276915c29f2f.zip",
+      "upstream_commit": "68734c52556d3d7a6db34c603dd9276915c29f2f",
+      "waydroid_script_ref_commit": "9fa3999bca87ea38cb11afcae2e0c77e3f365383",
+      "publisher": "Google LLC (ChromeOS ARCVM prebuilt; repackaged by supremegamers/vendor_google_proprietary_ndk_translation-prebuilt)",
+      "version": "0.2.3",
+      "build_fingerprint": "google/zork/zork_cheets:13/R125-15853.53.0/11865392:user/release-keys",
+      "android_api_compat": [
+        "Android 13 (API 33)"
+      ],
+      "arm32_supported": true,
+      "arm64_supported": true,
+      "supported_arm_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "armeabi"
+      ],
+      "archive_size_bytes": 17827087,
+      "archive_sha256": "a142d1586c9eafb5edf62277110f2128bc03066179a6783bcaa33ee322e1cbd0",
+      "archive_md5": "0b2207c490fcb400aa5c87fcf0d52d38",
+      "archive_entries": 196,
+      "overlay_files_installed": 177,
+      "core_elfs": [
+        {
+          "overlay_path": "system/lib/libndk_translation.so",
+          "size_bytes": 2512796,
+          "sha256": "1cf788fb16890bb680b9eee0ab2c3802cf980fc169d08883d6003ef7ceaa8657",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "liblog.so",
+            "libandroid.so",
+            "libdl_android.so",
+            "libcutils.so",
+            "libnativehelper.so",
+            "libz.so",
+            "libc++.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libndk_translation.so",
+          "size_bytes": 2500792,
+          "sha256": "37b56c2e542c4c1cf6a2743f58eea78fcd5bc33ddc000de1c5d26bb9c3be5ba4",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "liblog.so",
+            "libandroid.so",
+            "libdl_android.so",
+            "libc++.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/ndk_translation_program_runner_binfmt_misc",
+          "size_bytes": 56532,
+          "sha256": "f0dfe787db52fb5e795ef9c4fa023bb70dbe98355e2b515a34584fe9b7f93eb7",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libndk_translation.so",
+            "liblog.so",
+            "libc++.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/ndk_translation_program_runner_binfmt_misc_arm64",
+          "size_bytes": 60744,
+          "sha256": "5a850d6b984043a5be369154ad0a8410353f8ff0ab085d95056acc47a9e34afa",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libndk_translation.so",
+            "liblog.so",
+            "libc++.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        }
+      ],
+      "license": "Proprietary — ARM_TO_AMD_DBT_LICENSE.txt (permits ARM ISA copyright redistribution/execution solely in conjunction with AMD-64 CPU cores licensed or sold by AMD; patent rights expressly excluded)",
+      "license_files_in_archive": [
+        "ARM_TO_AMD_DBT_LICENSE.txt"
+      ],
+      "redistributable_in_iso": false,
+      "native_verification_status": "VERIFIED_NATIVE_AMD_RYZEN_5_5600X_A13_OVERLAYFS",
+      "known_limitations": [
+        "Proprietary and AMD-only under ARM_TO_AMD_DBT_LICENSE.txt; must never be redistributed in the Mark Linux ISO.",
+        "Go 1.27 standalone ELF binaries (libsyncthingnative.so ARM64 and ARM32) crash deterministically with SIGSEGV (SEGV_MAPERR, fault addr 0x2) across all tested NDK_TRANSLATION_MODE and NDK_TRANSLATION_FLAGS combinations.",
+        "32-bit lib/libndk_translation.so only accepts 'interpret-only' or 'translate-only' and aborts with SIGABRT ('Unrecognized translation mode') if global ndk_translation.mode is set to 'light-translate-or-interpret'.",
+        "Safe dual-ABI mode 'interpret-only' incurs severe ARM32 CPU overhead (median cold load+invoke 1409.861 ms, wall 1816.556 ms vs Houdini HPE-14 ARM32 316.935 ms / 323.443 ms).",
+        "32-bit lib/libndk_translation.so requires host CPU 'movbe' instruction in addition to ssse3, sse4_1, sse4_2, and popcnt."
+      ]
+    },
+    {
+      "variant": "houdini-hpe14",
+      "backend": "libhoudini",
+      "cached_archive_path": "builds/arm-translation-cache/downloads/libhoudini-android13-2f8f0886.zip",
+      "upstream_url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/2f8f088671182e17e67321e098e8411a3972a628.zip",
+      "upstream_commit": "2f8f088671182e17e67321e098e8411a3972a628",
+      "publisher": "Intel Corporation (extracted from Google Play Games on PC HPE image; repackaged by supremegamers/vendor_intel_proprietary_houdini)",
+      "version": "14.0.0_y.GoogleGame_com1.3 (ARM32) / 14.0.0_z.GoogleGame_com1.3 (ARM64)",
+      "build_fingerprint": "google/kiwi_x86_64_dev/vsoc_kiwi_x86_64:14/UKW1.260829.001/16213459:user/release-keys",
+      "android_api_compat": [
+        "Android 13 (API 33) — verified via OverlayFS + Bionic NativeBridge & standalone ELF",
+        "Android 14 (API 34) — upstream build target"
+      ],
+      "arm32_supported": true,
+      "arm64_supported": true,
+      "supported_arm_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "armeabi"
+      ],
+      "archive_size_bytes": 75152963,
+      "archive_sha256": "2e82cdc88ddc4d418f7fb861aeebb7c49c83a91b97f57da10510b5e1146a4ed5",
+      "archive_md5": "37fe0899f1e4da7f9a724cca1c1ab1ea",
+      "archive_entries": 675,
+      "overlay_files_installed": 650,
+      "core_elfs": [
+        {
+          "overlay_path": "system/lib/libhoudini.so",
+          "size_bytes": 7688252,
+          "sha256": "bfdad39a4b658fdd7e03f2638d6ec314a8983ec7ec2cd55def510d31958d8489",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libdl.so",
+            "libdl_android.so",
+            "libc.so",
+            "libc++.so",
+            "libstdc++.so",
+            "libm.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libhoudini.so",
+          "size_bytes": 9421784,
+          "sha256": "5ef64035ec89bca3d5e33b9f3b6556f98f6c11d11957387d403ae4a4d7cc40ec",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libdl.so",
+            "libdl_android.so",
+            "libc.so",
+            "libc++.so",
+            "libstdc++.so",
+            "libm.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/houdini",
+          "size_bytes": 9260,
+          "sha256": "5545833168adcf5e0a79d92cabc21bb1774845d8a2c9cd089641b3adcc317a72",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libhoudini.so",
+            "libdl.so",
+            "libc.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/houdini64",
+          "size_bytes": 9784,
+          "sha256": "f815ccee39d410c8b334dc1d2239508ff488141968c9f82f4764e7d83322fb0f",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libhoudini.so",
+            "libdl.so",
+            "libc.so"
+          ]
+        }
+      ],
+      "license": "Proprietary — Intel Houdini (no LICENSE or NOTICE file included in archive)",
+      "license_files_in_archive": [],
+      "redistributable_in_iso": false,
+      "native_verification_status": "VERIFIED_NATIVE_AMD_RYZEN_5_5600X_A13_OVERLAYFS",
+      "known_limitations": [
+        "Proprietary Intel binary with no redistribution license; must never be included in the Mark Linux ISO.",
+        "Both lib/libhoudini.so and lib64/libhoudini.so contain 'ibt_get_expire_date' and 'expire_date' symbols/markers (future date-based expiry risk; actively warned by mark-arm-bridge).",
+        "Upstream prebuilts/etc/init/houdini.rc references /vendor/etc/binfmt_misc/* instead of /system/etc/binfmt_misc/* (automatically patched by mark-arm-bridge install/repair).",
+        "Does not ship standalone /system/bin/arm{,64}/linker* or app_process*; relies on internal Houdini ELF loader.",
+        "Physical Intel x86_64 CPU execution is PENDING_PHYSICAL_INTEL_HARDWARE (tested natively only on AMD Ryzen 5 5600X)."
+      ]
+    },
+    {
+      "variant": "houdini-chromeos-r130",
+      "backend": "libhoudini",
+      "cached_archive_path": "builds/arm-translation-cache/downloads/libhoudini-android13-r130-740353bf.zip",
+      "upstream_url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/740353bf4391969902bc80ee2a9258db18481b45.zip",
+      "upstream_commit": "740353bf4391969902bc80ee2a9258db18481b45",
+      "publisher": "Intel Corporation (extracted from ChromeOS ARCVM volteer/hatch/octopus images; repackaged by supremegamers/vendor_intel_proprietary_houdini)",
+      "version": "13.0.1_y.39489.g (ARM32) / 13.0.1_z.39489.g (ARM64)",
+      "build_fingerprint": "google/volteer/volteer_cheets:13/R130-16033.58.0/12608590:user/release-keys (also octopus_cheets / hatch_cheets)",
+      "android_api_compat": [
+        "Android 13 (API 33) — FAILS on AMD Ryzen 5 5600X (initialize=false, SIGTRAP on standalone ELF); Physical Intel untested"
+      ],
+      "arm32_supported": true,
+      "arm64_supported": true,
+      "supported_arm_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "armeabi"
+      ],
+      "archive_size_bytes": 65253995,
+      "archive_sha256": "a1503c46f4836ebaa7ae9b24752fcd0820d2d395ea181b14f75c9919cbae1413",
+      "archive_md5": "d4824c0c00e8fa9611e1db5124ec61f9",
+      "archive_entries": 556,
+      "overlay_files_installed": 531,
+      "core_elfs": [
+        {
+          "overlay_path": "system/lib/libhoudini.so",
+          "size_bytes": 7733564,
+          "sha256": "1778fcc4ef77c98de04ab53d6f75874eb1e85ba45c3918f51f02ccc1d20f26f0",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libdl.so",
+            "libdl_android.so",
+            "libc.so",
+            "libc++.so",
+            "libstdc++.so",
+            "libm.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libhoudini.so",
+          "size_bytes": 9652280,
+          "sha256": "c459cbbdbebb445fbc57cfc56dd0b353c75db3a14fe31748ec6d34e421726a88",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libdl.so",
+            "libdl_android.so",
+            "libc.so",
+            "libc++.so",
+            "libstdc++.so",
+            "libm.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/houdini",
+          "size_bytes": 9260,
+          "sha256": "ab3f36aa385a98752936b03ec91fcab5bc2adc2e2e346488c94f236f828f89bb",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libhoudini.so",
+            "libdl.so",
+            "libc.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/houdini64",
+          "size_bytes": 9784,
+          "sha256": "c77df0ddd7040131acabfc0d5ea30b955ce03a523d8becfe0e2fb1e9f2e9ebb4",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libhoudini.so",
+            "libdl.so",
+            "libc.so"
+          ]
+        }
+      ],
+      "license": "Proprietary — Intel Houdini (no LICENSE or NOTICE file included in archive)",
+      "license_files_in_archive": [],
+      "redistributable_in_iso": false,
+      "native_verification_status": "FAILED_ON_AMD_RYZEN_5_5600X_PENDING_PHYSICAL_INTEL",
+      "known_limitations": [
+        "Proprietary Intel binary with no redistribution license; must never be included in the Mark Linux ISO.",
+        "On AMD Ryzen 5 5600X (2026-12-26), NativeBridge initialize() returns false for both ARM64 and ARM32, and standalone /system/bin/houdini{,64} aborts immediately with SIGTRAP (rc=133, SI_USER).",
+        "Contains 'expire_date' metadata strings in lib/libhoudini.so and lib64/libhoudini.so.",
+        "Upstream houdini.rc references /vendor/etc/binfmt_misc/* (patched by mark-arm-bridge).",
+        "Physical Intel x86_64 CPU behavior is UNVERIFIED (PENDING_PHYSICAL_INTEL_HARDWARE)."
+      ]
+    },
+    {
+      "variant": "houdini-hpe-ukw1-250103",
+      "backend": "libhoudini",
+      "cached_archive_path": "builds/arm-translation-cache/downloads/libhoudini-wsa13-7e21ea3f.zip",
+      "cached_filename_note": "Cached locally as libhoudini-wsa13-7e21ea3f.zip; verified archive contents are Google Play Games on PC HPE Android 14 UKW1.250103.001 (not WSA 13).",
+      "upstream_url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/7e21ea3f63bd89e9e8af54e32da41bd8b65c93a1.zip",
+      "upstream_commit": "7e21ea3f63bd89e9e8af54e32da41bd8b65c93a1",
+      "publisher": "Intel Corporation (extracted from Google Play Games on PC HPE image; repackaged by supremegamers/vendor_intel_proprietary_houdini)",
+      "version": "14.0.0b_y.GoogleGame_com1.0 (ARM32) / 14.0.0b_z.GoogleGame_com1.0 (ARM64)",
+      "build_fingerprint": "google/kiwi_x86_64/vsoc_kiwi_x86_64:14/UKW1.250103.001/12869825:user/release-keys",
+      "android_api_compat": [
+        "Android 13 (API 33) — NativeBridge JNI loads succeed, standalone ELF runner hangs/timeouts (20s) on AMD Ryzen 5 5600X",
+        "Android 14 (API 34) — upstream build target"
+      ],
+      "arm32_supported": true,
+      "arm64_supported": true,
+      "supported_arm_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "armeabi"
+      ],
+      "archive_size_bytes": 69275386,
+      "archive_sha256": "2459a1d39ffde2d19ce3d45196f2d92c222f7ba09db2048f26449eb310c3bd84",
+      "archive_md5": "f8cf5db10e5fdb9b77e98e515a9b08c9",
+      "archive_entries": 617,
+      "overlay_files_installed": 592,
+      "core_elfs": [
+        {
+          "overlay_path": "system/lib/libhoudini.so",
+          "size_bytes": 7651452,
+          "sha256": "1a74f9087600812ff4e66127a9d7b7a97310fbebac92479de7de2f1df15070c9",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libdl.so",
+            "libdl_android.so",
+            "libc.so",
+            "libc++.so",
+            "libstdc++.so",
+            "libm.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libhoudini.so",
+          "size_bytes": 9894424,
+          "sha256": "6bb208535fbd5741fe77259d9071eaf2718ce55f1889f39124dd303f8e8933ae",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libdl.so",
+            "libdl_android.so",
+            "libc.so",
+            "libc++.so",
+            "libstdc++.so",
+            "libm.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/houdini",
+          "size_bytes": 9260,
+          "sha256": "6e01a4c1a6b0480d2492784c08ee8aff1522a8da75df023e7743c543868a98cd",
+          "arch": "ELF32 EM_386",
+          "dt_needed": [
+            "libhoudini.so",
+            "libdl.so",
+            "libc.so"
+          ]
+        },
+        {
+          "overlay_path": "system/bin/houdini64",
+          "size_bytes": 9784,
+          "sha256": "12c7c5db60c5996156a8c4c887f2503f2f91a352c8f1a4e3799bd74ff96df54b",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libhoudini.so",
+            "libdl.so",
+            "libc.so"
+          ]
+        }
+      ],
+      "license": "Proprietary — Intel Houdini (no LICENSE or NOTICE file included in archive)",
+      "license_files_in_archive": [],
+      "redistributable_in_iso": false,
+      "native_verification_status": "PARTIAL_NATIVE_AMD_RYZEN_5_5600X_STANDALONE_ELF_TIMEOUT",
+      "known_limitations": [
+        "Proprietary Intel binary with no redistribution license; must never be included in the Mark Linux ISO.",
+        "NativeBridge ARM64/ARM32 JNI loads (VLC/KeePassDX/NewPipe/Termux) succeed, but standalone /system/bin/houdini64 and /system/bin/houdini hang until 20s timeout (rc=-124) on AMD Ryzen 5 5600X; earlier probes also observed intentional panic fault address 0xdead0000.",
+        "Contains 'expire_date' metadata strings in lib/libhoudini.so and lib64/libhoudini.so.",
+        "Superseded by houdini-hpe14 (2f8f0886) as the preferred Houdini variant.",
+        "Physical Intel x86_64 CPU behavior is UNVERIFIED (PENDING_PHYSICAL_INTEL_HARDWARE)."
+      ]
+    },
+    {
+      "variant": "teto-a13-v1.0.0",
+      "backend": "teto",
+      "cached_archive_path": "builds/arm-translation-cache/downloads/teto-a13-files-v1.0.0.zip",
+      "upstream_url": "https://github.com/YuryenUcahh/teto-waydroid-a13/releases/download/v1.0.0/teto-a13-files.zip",
+      "upstream_release_tag": "v1.0.0",
+      "publisher": "YuryenUcahh (Android 13 adaptation of denialwm/teto 16.0.0 / Google AOSP Berberis)",
+      "version": "v1.0.0 (Teto 16.0.0 / NativeBridge v8)",
+      "build_fingerprint": "Waydroid Android 13 (LineageOS 20) host adaptation using Android 17 guest libraries",
+      "android_api_compat": [
+        "Android 13 (API 33) — ARM64-only via nbpoke RegisterNatives shim, libvk2.so Vulkan 1.4 stubs, and 5-byte LineageOS 20 linker64 TLS patch"
+      ],
+      "arm32_supported": false,
+      "arm64_supported": true,
+      "supported_arm_abis": [
+        "arm64-v8a"
+      ],
+      "archive_size_bytes": 7755889,
+      "archive_sha256": "8a70cd0129ab9a6fedc3c53088ae031e9e3db0797df41e99990463080b085030",
+      "archive_md5": "07b78a98240a6b9ee819ec1d98362631",
+      "archive_entries": 95,
+      "overlay_files_installed": 72,
+      "core_elfs": [
+        {
+          "overlay_path": "system/lib64/libberberis_arm64.so",
+          "role": "nbpoke-a13 RegisterNatives shim",
+          "size_bytes": 15712,
+          "sha256": "0165c408897791ac955ef04dd1fb1fbeb903358a580f552f109ac9238bcabe29",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "liblog.so",
+            "libc.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libberberis_arm64_real.so",
+          "role": "Real Teto translator (DT_NEEDED libc++.so patched to libcxx.so)",
+          "size_bytes": 2708480,
+          "sha256": "574998811309753e7e610260cb4749d1bc9899d85b044b0402e4e6487f5446b6",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "liblog.so",
+            "libandroid.so",
+            "libdl_android.so",
+            "libcxx.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libberberis_exec_region.so",
+          "size_bytes": 575328,
+          "sha256": "eab5f6047e22edb63d5e5a2fe7520aedc9254afa51b2007dd6253003e749a43b",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libc++.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libcxx.so",
+          "role": "Host libc++ with patched SONAME libcxx.so",
+          "size_bytes": 1117448,
+          "sha256": "a801de6c94a02da1fba4f8dfb65452f0cd943b7d1c52c0777afee00e8a7b9717",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": [
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        },
+        {
+          "overlay_path": "system/lib64/libvk2.so",
+          "role": "16 Vulkan 1.4 stub entry points for Android 13 host compatibility",
+          "size_bytes": 10272,
+          "sha256": "d53c3519eb7f485eb277ef15218d4f740e25dcaa6b752c5ae1b10aa8b878254a",
+          "arch": "ELF64 EM_X86_64",
+          "dt_needed": []
+        },
+        {
+          "overlay_path": "system/bin/arm64/linker64",
+          "role": "Guest ARM64 linker with 5-byte TLS offset patch for LineageOS 20 A13 bionic",
+          "size_bytes": 929624,
+          "sha256": "bb1db2f86364b27f918a304e6ab4d82e3979c3465f5cc5e210a9fc9a46c48d45",
+          "arch": "ELF64 EM_AARCH64",
+          "dt_needed": []
+        },
+        {
+          "overlay_path": "system/bin/arm64/app_process64",
+          "size_bytes": 51216,
+          "sha256": "5bcf257b6f044c5cb0a3c8ba3315d084721dd546a726cc99c20195317cea4a20",
+          "arch": "ELF64 EM_AARCH64",
+          "dt_needed": [
+            "linux-vdso.so.1",
+            "libc++.so",
+            "libc.so",
+            "libm.so",
+            "libdl.so"
+          ]
+        }
+      ],
+      "license": "Apache-2.0 (LICENSE.teto + NOTICE; compliance audit notes NOTICE omits utzcoz copyright from system/etc/ld.config.arm64.txt and upstream AOSP/Google Berberis attributions)",
+      "license_files_in_archive": [
+        "LICENSE.teto",
+        "NOTICE"
+      ],
+      "redistributable_in_iso": true,
+      "currently_bundled_in_iso": false,
+      "native_verification_status": "VERIFIED_NATIVE_AMD_RYZEN_5_5600X_A13_OVERLAYFS",
+      "known_limitations": [
+        "ARM64-only (arm64-v8a); provides zero 32-bit ARM (armeabi-v7a / armeabi) translation.",
+        "No binfmt_misc runner by design (ro.enable.native.bridge.exec=0, ro.enable.native.bridge.exec64=0); standalone ARM64 ELF binaries (e.g. syncthing) cannot execute via binfmt_misc.",
+        "Requires ro.berberis.flags=android-mmap-noreserve.",
+        "Guest linker64 uses hardcoded 5-byte TLS offset patches specific to LineageOS 20 Android 13 bionic; image updates may break offsets.",
+        "nbpoke RegisterNatives shim patches ART JNI tables at runtime (fragile across ART changes; requires full Waydroid ART validation on bare metal).",
+        "Higher peak RSS (~97.9 MB VmHWM on VLC ARM64 vs ~58.6 MB libndk and ~71.9 MB houdini-hpe14); benefits from hardware BMI2 (AMD Zen 3+ cpu_family >= 25 or Intel Haswell+).",
+        "Upstream NOTICE file lacks utzcoz and AOSP/Google Berberis attributions and must be remediated before any future ISO bundling."
+      ]
+    }
+  ],
+  "waydroid_images": [
+    {
+      "name": "system.img",
+      "path": "builds/cache/waydroid-images/system.img",
+      "distribution": "Waydroid LineageOS 20 (Android 13 / API 33, x86_64)",
+      "android_version": "13",
+      "android_sdk": 33,
+      "size_bytes": 1827717120,
+      "sha256": "30c87ee44412fee4f50173716a6bb7c6941d3021853f0adab4a249da8a9455ab",
+      "md5": "5ee4eeb3368b3200c1f9c55ce63b2c7e"
+    },
+    {
+      "name": "vendor.img",
+      "path": "builds/cache/waydroid-images/vendor.img",
+      "distribution": "Waydroid LineageOS 20 (Android 13 / API 33, x86_64)",
+      "android_version": "13",
+      "android_sdk": 33,
+      "vendor_fingerprint": "waydroid/lineage_waydroid_x86_64/waydroid_x86_64:13/TQ3A.230901.001/aleasto10221306:userdebug/test-keys",
+      "size_bytes": 562388992,
+      "sha256": "c49c75c0e703bac7f1495e6db0e9232390a6539b3d732999dd601c63cb01bdd3",
+      "md5": "3ae3c015d5dc5875c1c261d04d4d188d"
+    }
+  ],
+  "test_apks": [
+    {
+      "filename": "VLC-Android-3.7.1-armeabi-v7a.apk",
+      "path": "builds/arm-translation-cache/apks/VLC-Android-3.7.1-armeabi-v7a.apk",
+      "package_name": "org.videolan.vlc",
+      "upstream_url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-armeabi-v7a.apk",
+      "official_sha256_url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-armeabi-v7a.apk.sha256",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 47073346,
+      "sha256": "a6a7f940e4bd190c9a70f3f0dc97c1c402c10200af20edac7a1d452b24abd8a0",
+      "supported_abis": [
+        "armeabi-v7a"
+      ],
+      "native_libs": {
+        "armeabi-v7a": [
+          "libc++_shared.so",
+          "libmla.so",
+          "libvlc.so",
+          "libvlcjni.so"
+        ]
+      },
+      "role": "ARM32 single-ABI heavy multi-lib DT_NEEDED chain (38.4 MB libvlc.so + libc++_shared.so + libvlcjni.so + libmla.so; benchmark & real symbol execution target)"
+    },
+    {
+      "filename": "VLC-Android-3.7.1-arm64-v8a.apk",
+      "path": "builds/arm-translation-cache/apks/VLC-Android-3.7.1-arm64-v8a.apk",
+      "package_name": "org.videolan.vlc",
+      "upstream_url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-arm64-v8a.apk",
+      "official_sha256_url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-arm64-v8a.apk.sha256",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 47990842,
+      "sha256": "bea9ea0cdecfd8f461ef305d2afe5d1ac1459cfb9156acce2f615788a486de74",
+      "supported_abis": [
+        "arm64-v8a"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libc++_shared.so",
+          "libmla.so",
+          "libvlc.so",
+          "libvlcjni.so"
+        ]
+      },
+      "role": "ARM64 single-ABI heavy multi-lib DT_NEEDED chain (42.8 MB libvlc.so + libc++_shared.so + libvlcjni.so + libmla.so; benchmark & real symbol execution target)"
+    },
+    {
+      "filename": "VLC-Android-3.7.1-x86_64.apk",
+      "path": "builds/arm-translation-cache/apks/VLC-Android-3.7.1-x86_64.apk",
+      "package_name": "org.videolan.vlc",
+      "upstream_url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-x86_64.apk",
+      "official_sha256_url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-x86_64.apk.sha256",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 49444910,
+      "sha256": "4646633ede40c4784c5584087cffc5c60cc45b16966ae0b36cedd784d7c4a11e",
+      "supported_abis": [
+        "x86_64"
+      ],
+      "native_libs": {
+        "x86_64": [
+          "libc++_shared.so",
+          "libmla.so",
+          "libvlc.so",
+          "libvlcjni.so"
+        ]
+      },
+      "role": "x86_64 native control (49.0 MB libvlc.so; non-regression & baseline performance control)"
+    },
+    {
+      "filename": "syncthing-arm32.apk",
+      "path": "builds/arm-translation-cache/apks/syncthing-arm32.apk",
+      "package_name": "com.nutomic.syncthingandroid",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 19867893,
+      "sha256": "2fdcc6e05ac918c3acb635eab7de09b01977b56d226e4cc3557e545311556336",
+      "supported_abis": [
+        "armeabi-v7a"
+      ],
+      "native_libs": {
+        "armeabi-v7a": [
+          "libandroidx.graphics.path.so",
+          "libsyncthingnative.so"
+        ]
+      },
+      "role": "ARM32 single-ABI Go 1.27 standalone ELF executable (libsyncthingnative.so; binfmt_misc runner & crash forensics target)"
+    },
+    {
+      "filename": "syncthing-arm64.apk",
+      "path": "builds/arm-translation-cache/apks/syncthing-arm64.apk",
+      "package_name": "com.nutomic.syncthingandroid",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 19319025,
+      "sha256": "8eebab610dfd6c3428aa7f1e8996c47e49c2006a8dd5782d6d3b9987ca0605b1",
+      "supported_abis": [
+        "arm64-v8a"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libandroidx.graphics.path.so",
+          "libsyncthingnative.so"
+        ]
+      },
+      "role": "ARM64 single-ABI Go 1.27 standalone ELF executable (libsyncthingnative.so; binfmt_misc runner & crash forensics target)"
+    },
+    {
+      "filename": "termux-arm32.apk",
+      "path": "builds/arm-translation-cache/apks/termux-arm32.apk",
+      "package_name": "com.termux",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 32250911,
+      "sha256": "89416397b70f9ff67a0044e8abe6ef82487cd48fcf543e2d23e02688cc541cf0",
+      "supported_abis": [
+        "armeabi-v7a"
+      ],
+      "native_libs": {
+        "armeabi-v7a": [
+          "libtermux-bootstrap.so",
+          "libtermux.so"
+        ]
+      },
+      "role": "ARM32 single-ABI terminal JNI + embedded bootstrap archive"
+    },
+    {
+      "filename": "termux-arm64.apk",
+      "path": "builds/arm-translation-cache/apks/termux-arm64.apk",
+      "package_name": "com.termux",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 35106607,
+      "sha256": "72fdb596045116bf5ba1b5bdf5b26fddb9acc0bd074ad9f2da9eb0ae85e83a4e",
+      "supported_abis": [
+        "arm64-v8a"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libtermux-bootstrap.so",
+          "libtermux.so"
+        ]
+      },
+      "role": "ARM64 single-ABI terminal JNI + embedded bootstrap archive"
+    },
+    {
+      "filename": "aegis.apk",
+      "path": "builds/arm-translation-cache/apks/aegis.apk",
+      "package_name": "com.beemdevelopment.aegis",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 6881897,
+      "sha256": "fa091c91912c0d56ec3553394fac4158f9a9d178e93bcbb35419601d788cb528",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libimage_processing_util_jni.so",
+          "libsurface_util_jni.so"
+        ],
+        "armeabi-v7a": [
+          "libimage_processing_util_jni.so",
+          "libsurface_util_jni.so"
+        ],
+        "x86": [
+          "libimage_processing_util_jni.so",
+          "libsurface_util_jni.so"
+        ],
+        "x86_64": [
+          "libimage_processing_util_jni.so",
+          "libsurface_util_jni.so"
+        ]
+      },
+      "role": "Multi-ABI (ARM32/ARM64/x86/x86_64) camera/surface JNI APK (bare-metal ABI selection & x86_64 preference verification)"
+    },
+    {
+      "filename": "keepassdx.apk",
+      "path": "builds/arm-translation-cache/apks/keepassdx.apk",
+      "package_name": "com.kunzisoft.keepass.free",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 16374273,
+      "sha256": "a02ebf4d4ce9e7c274979a793133b8037b755a98959933c1aedc7e2b1717cdf5",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libaes.so",
+          "libargon2.so"
+        ],
+        "armeabi-v7a": [
+          "libaes.so",
+          "libargon2.so"
+        ],
+        "x86": [
+          "libaes.so",
+          "libargon2.so"
+        ],
+        "x86_64": [
+          "libaes.so",
+          "libargon2.so"
+        ]
+      },
+      "role": "Dual-ABI crypto JNI workload (libaes.so + libargon2.so extracted per ARM32 & ARM64 for NativeBridge tests; multi-ABI bare-metal test)"
+    },
+    {
+      "filename": "neostore.apk",
+      "path": "builds/arm-translation-cache/apks/neostore.apk",
+      "package_name": "com.machiav3lli.fdroid",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 5971935,
+      "sha256": "4bcdf96667fdc89c357ab4a3a3aea6fb22181e69783427982a2be0707dd347bf",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "armeabi-v7a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86_64": [
+          "libandroidx.graphics.path.so"
+        ]
+      },
+      "role": "Multi-ABI (ARM32/ARM64/x86/x86_64) AndroidX graphics JNI app store client (bare-metal matrix candidate)"
+    },
+    {
+      "filename": "newpipe.apk",
+      "path": "builds/arm-translation-cache/apks/newpipe.apk",
+      "package_name": "org.schabi.newpipe",
+      "sha256_sidecar_verified": null,
+      "size_bytes": 16980865,
+      "sha256": "0ab2b9b5103bd3173cb4540f9a2fe660d93a44ac17254e7d13b26d1d8f012192",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libandroidx.graphics.path.so",
+          "libsqliteJni.so"
+        ],
+        "armeabi-v7a": [
+          "libandroidx.graphics.path.so",
+          "libsqliteJni.so"
+        ],
+        "x86": [
+          "libandroidx.graphics.path.so",
+          "libsqliteJni.so"
+        ],
+        "x86_64": [
+          "libandroidx.graphics.path.so",
+          "libsqliteJni.so"
+        ]
+      },
+      "role": "Dual-ABI SQLite JNI workload (libsqliteJni.so extracted per ARM32 & ARM64 for NativeBridge tests; multi-ABI bare-metal test)"
+    },
+    {
+      "filename": "opencalculator.apk",
+      "path": "builds/cache/waydroid-apks/opencalculator.apk",
+      "package_name": "com.darkempire78.opencalculator",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 2359134,
+      "sha256": "2642613868a8a80f0ce963a4863bc153e7281b97b3bbdf36ca92a99dded7134a",
+      "supported_abis": [],
+      "native_libs": {},
+      "role": "Pure Java/Kotlin (noarch) control APK — zero native .so libraries"
+    },
+    {
+      "filename": "fossify-filemanager.apk",
+      "path": "builds/cache/waydroid-apks/fossify-filemanager.apk",
+      "package_name": "org.fossify.filemanager",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 10033818,
+      "sha256": "ba653eade09420992b7d0168febf2bf2b7c0b5392c0c1199a5c2a752d20dc9f4",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "armeabi-v7a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86_64": [
+          "libandroidx.graphics.path.so"
+        ]
+      },
+      "role": "Multi-ABI (ARM32/ARM64/x86/x86_64) x86_64-capable Waydroid control APK"
+    },
+    {
+      "filename": "fossify-notes.apk",
+      "path": "builds/cache/waydroid-apks/fossify-notes.apk",
+      "package_name": "org.fossify.notes",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 9528948,
+      "sha256": "5a56e0e39cc488e1f3b947d3801006d3b7450ec73c67f03195c64c5fd3b6bced",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "armeabi-v7a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86_64": [
+          "libandroidx.graphics.path.so"
+        ]
+      },
+      "role": "Multi-ABI (ARM32/ARM64/x86/x86_64) x86_64-capable Waydroid control APK"
+    }
+  ],
+  "upgrade_regression_apks": [
+    {
+      "filename": "fossify-notes-prev.apk",
+      "path": "builds/cache/waydroid-apks/fossify-notes-prev.apk",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 9449454,
+      "sha256": "7dd0d7188a57d9678dffa8d0742a3a493c4d779c8238ffaa7da999ab62172daf",
+      "supported_abis": [
+        "arm64-v8a",
+        "armeabi-v7a",
+        "x86",
+        "x86_64"
+      ],
+      "native_libs": {
+        "arm64-v8a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "armeabi-v7a": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86": [
+          "libandroidx.graphics.path.so"
+        ],
+        "x86_64": [
+          "libandroidx.graphics.path.so"
+        ]
+      },
+      "role": "Previous-version Waydroid APK cached for in-place upgrade regression checks"
+    },
+    {
+      "filename": "opencalculator-prev.apk",
+      "path": "builds/cache/waydroid-apks/opencalculator-prev.apk",
+      "sha256_sidecar_verified": true,
+      "size_bytes": 2350886,
+      "sha256": "e8a2305969e7bef86859b7203b4cd0699f39133350c40fea81a63768d5831471",
+      "supported_abis": [],
+      "native_libs": {},
+      "role": "Previous-version pure Java/Kotlin APK cached for in-place upgrade regression checks"
+    }
+  ]
+}

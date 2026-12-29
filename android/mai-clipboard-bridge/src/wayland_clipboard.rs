@@ -1,7 +1,6 @@
 //! Wayland clipboard integration
 
-use crate::{ClipboardBridgeError, ClipboardContent, ClipboardFormat};
-use std::time::SystemTime;
+use crate::{ClipboardBridgeError, ClipboardContent};
 
 /// Wayland clipboard interface
 pub struct WaylandClipboard {

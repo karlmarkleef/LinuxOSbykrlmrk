@@ -17,8 +17,7 @@
 //! use controlled virtual devices.
 
 use crate::{
-    ButtonState, InputBridgeError, InputEvent, InputEventType, KeyCode, KeyState, PointerAxis,
-    PointerButton,
+    ButtonState, InputBridgeError, InputEvent, InputEventType, KeyState, PointerAxis, PointerButton,
 };
 use libc::{c_int, c_void, timeval};
 use nix::fcntl::{OFlag, open};
@@ -41,12 +40,19 @@ const DIR_WRITE: u32 = 1;
 const fn ioctl_cmd(dir: u32, ty: u32, nr: u32, size: u32) -> libc::c_ulong {
     ((dir as libc::c_ulong & 0x3) << 30)
         | ((ty as libc::c_ulong & 0xff) << 8)
-        | ((nr as libc::c_ulong & 0xff) << 0)
+        | (nr as libc::c_ulong & 0xff)
         | ((size as libc::c_ulong & 0x3fff) << 16)
 }
 
-/// Uinput ioctl base character (`'u'` = 117).
-const UINPUT_IOCTL_BASE: u32 = b'u' as u32;
+/// Uinput ioctl base character.
+///
+/// Must match `UINPUT_IOCTL_BASE` from `<linux/uinput.h>`, which is the
+/// uppercase `'U'` (0x55). The lowercase `'u'` (0x75) produces ioctl
+/// numbers outside the driver's ioctl space, so every uinput ioctl is
+/// rejected with `EINVAL` (this was the root cause of the
+/// `uinput ioctl set_bit failed: Invalid argument (os error 22)`
+/// failure in M4.18.9F.1).
+const UINPUT_IOCTL_BASE: u32 = b'U' as u32;
 
 /// UI_SET_EVBIT   = _IOW('u', 100, int)
 const UI_SET_EVBIT: libc::c_ulong = ioctl_cmd(
@@ -101,6 +107,9 @@ const UINPUT_MAX_NAME_SIZE: usize = 80;
 // ---------------------------------------------------------------------------
 // evdev constants (from <linux/input.h> / <linux/input-event-codes.h>)
 // ---------------------------------------------------------------------------
+
+/// Bus type for virtual input devices (`<linux/uapi>/input.h`: BUS_VIRTUAL).
+const BUS_VIRTUAL: u16 = 0x06;
 
 /// Event types
 const EV_SYN: u16 = 0x00;
@@ -300,7 +309,7 @@ impl AndroidInputHandler {
         // Device identity + name.
         let mut setup = unsafe { std::mem::zeroed::<libc::uinput_setup>() };
         setup.id = libc::input_id {
-            bustype: 0,     // BUS_VIRTUAL
+            bustype: BUS_VIRTUAL,
             vendor: 0x1D6B, // Linux Foundation
             product: 0x0001,
             version: 1,
@@ -594,5 +603,68 @@ fn button_code(button: PointerButton) -> u16 {
         PointerButton::Forward => 0x115, // BTN_FORWARD
         PointerButton::Back => 0x116,    // BTN_BACK
         PointerButton::Task => 0x117,    // BTN_TASK
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests (M4.18.9F.1)
+//
+// The root cause of the `uinput ioctl set_bit failed: Invalid argument (os
+// error 22)` failure was the ioctl base character: it was lowercase
+// `'u'` (0x75) while the kernel UAPI requires uppercase `'U'` (0x55).
+// These tests pin the encoding of every uinput ioctl command against the
+// values computed from the UAPI definitions.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `UINPUT_IOCTL_BASE` must be `'U'` (0x55), per `<linux/uinput.h>`.
+    #[test]
+    fn uinput_ioctl_base_matches_uapi() {
+        assert_eq!(UINPUT_IOCTL_BASE, b'U' as u32);
+    }
+
+    /// `UI_SET_EVBIT = _IOW('U', 100, int)`, etc.
+    #[test]
+    fn set_bit_ioctl_encodings_match_uapi() {
+        // _IOW('U', 100, int): dir=write(1), size=4, type='U', nr=100
+        assert_eq!(UI_SET_EVBIT, 0x4004_5564);
+        // _IOW('U', 101, int)
+        assert_eq!(UI_SET_KEYBIT, 0x4004_5565);
+        // _IOW('U', 102, int)
+        assert_eq!(UI_SET_RELBIT, 0x4004_5566);
+        // _IOW('U', 103, int)
+        assert_eq!(UI_SET_ABSBIT, 0x4004_5567);
+    }
+
+    /// `UI_DEV_CREATE = _IO('U', 1)` and `UI_DEV_DESTROY = _IO('U', 2)`.
+    #[test]
+    fn device_create_destroy_ioctl_encodings_match_uapi() {
+        assert_eq!(UI_DEV_CREATE, 0x5501);
+        assert_eq!(UI_DEV_DESTROY, 0x5502);
+    }
+
+    /// `UI_DEV_SETUP = _IOW('U', 3, struct uinput_setup)`;
+    /// `struct uinput_setup` is 92 bytes (input_id 8 + name[80] + ff_effects_max 4).
+    #[test]
+    fn dev_setup_ioctl_encoding_matches_uapi() {
+        assert_eq!(UI_DEV_SETUP, 0x405C_5503);
+        assert_eq!(std::mem::size_of::<libc::uinput_setup>(), 92);
+    }
+
+    /// `UI_ABS_SETUP = _IOW('U', 4, struct uinput_abs_setup)`;
+    /// `struct uinput_abs_setup` is 28 bytes (code:2 + padding:2 + absinfo:24).
+    #[test]
+    fn abs_setup_ioctl_encoding_matches_uapi() {
+        assert_eq!(UI_ABS_SETUP, 0x401C_5504);
+        assert_eq!(std::mem::size_of::<libc::uinput_abs_setup>(), 28);
+    }
+
+    /// `BUS_VIRTUAL = 0x06` (from `<linux/uapi>/input.h`).
+    #[test]
+    fn bus_virtual_constant_is_correct() {
+        assert_eq!(BUS_VIRTUAL, 0x06);
     }
 }

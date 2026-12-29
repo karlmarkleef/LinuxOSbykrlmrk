@@ -112,6 +112,34 @@ impl WaylandCaps {
             dmabuf_formats: formats.to_vec(),
         }
     }
+
+    /// Create a mock capabilities struct for testing.
+    ///
+    /// This returns a fully populated `WaylandCaps` with all capabilities
+    /// set to `true` and dummy format lists, suitable for unit tests that
+    /// don't have access to a live Wayland compositor.
+    pub fn mock() -> Self {
+        Self {
+            detected: true,
+            has_drm: true,
+            has_linux_dmabuf: true,
+            dmabuf_version: 4,
+            has_compositor: true,
+            compositor_version: 5,
+            has_shm: true,
+            has_subcompositor: true,
+            dmabuf_formats: vec![
+                DmabufFormat {
+                    format: DrmFormat::ARGB8888.to_fourcc(),
+                    modifier: 0,
+                },
+                DmabufFormat {
+                    format: DrmFormat::XRGB8888.to_fourcc(),
+                    modifier: 0,
+                },
+            ],
+        }
+    }
 }
 
 /// Graphics capability detector

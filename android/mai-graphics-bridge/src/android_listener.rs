@@ -25,7 +25,7 @@
 //! as a last resort so the socket file and fds are not leaked.
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::fs::MetadataExt;
@@ -126,6 +126,11 @@ impl AndroidDmabufListenerConfig {
                 "Android DMA-BUF poll interval must be greater than zero".to_string(),
             ));
         }
+        if self.idle_timeout.is_zero() {
+            return Err(GraphicsBridgeError::ConfigError(
+                "Android DMA-BUF idle timeout must be greater than zero".to_string(),
+            ));
+        }
         if self.dispatch_timeout.is_zero() {
             return Err(GraphicsBridgeError::ConfigError(
                 "Android DMA-BUF dispatch timeout must be greater than zero".to_string(),
@@ -134,6 +139,12 @@ impl AndroidDmabufListenerConfig {
         if self.socket_mode & !0o777 != 0 {
             return Err(GraphicsBridgeError::ConfigError(format!(
                 "Android DMA-BUF socket mode 0o{:o} contains non-permission bits",
+                self.socket_mode
+            )));
+        }
+        if self.socket_mode & 0o700 != 0o600 || self.socket_mode & 0o007 != 0 {
+            return Err(GraphicsBridgeError::ConfigError(format!(
+                "Android DMA-BUF socket mode 0o{:o} must grant owner read/write and no world access",
                 self.socket_mode
             )));
         }
@@ -503,15 +514,15 @@ impl AndroidDmabufListener {
     /// dispatch timeout. It is safe to call more than once.
     pub fn wait(&mut self) {
         self.shutdown();
-        if let Some(thread) = self.listener_thread.take() {
-            if let Err(e) = thread.join() {
-                warn!("Android DMA-BUF listener thread panicked: {e:?}");
-            }
+        if let Some(thread) = self.listener_thread.take()
+            && let Err(e) = thread.join()
+        {
+            warn!("Android DMA-BUF listener thread panicked: {e:?}");
         }
-        if let Some(thread) = self.dispatcher_thread.take() {
-            if let Err(e) = thread.join() {
-                warn!("Android DMA-BUF dispatcher thread panicked: {e:?}");
-            }
+        if let Some(thread) = self.dispatcher_thread.take()
+            && let Err(e) = thread.join()
+        {
+            warn!("Android DMA-BUF dispatcher thread panicked: {e:?}");
         }
     }
 }
@@ -531,15 +542,16 @@ struct BoundSocket {
 
 impl BoundSocket {
     fn bind(config: &AndroidDmabufListenerConfig) -> Result<Self, GraphicsBridgeError> {
-        if let Some(parent) = config.socket_path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    GraphicsBridgeError::PermissionDenied(format!(
-                        "failed to create Android DMA-BUF socket directory {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
+        if let Some(parent) = config.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                GraphicsBridgeError::PermissionDenied(format!(
+                    "failed to create Android DMA-BUF socket directory {}: {e}",
+                    parent.display()
+                ))
+            })?;
         }
 
         prepare_socket_path(&config.socket_path, config.remove_stale_socket)?;
@@ -1058,6 +1070,7 @@ mod tests {
     use super::*;
     use crate::DrmFormat;
     use crate::android_dmabuf::AndroidDmabufDescriptor;
+    use std::os::fd::RawFd;
     use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1146,6 +1159,18 @@ mod tests {
             modifier: 0,
             timestamp_ns: monotonic_now_ns(),
         }
+    }
+
+    #[test]
+    fn listener_config_rejects_zero_idle_timeout_and_world_access() {
+        let path = TestSocketPath::new();
+        let mut cfg = config(&path.path);
+        cfg.idle_timeout = Duration::ZERO;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = config(&path.path);
+        cfg.socket_mode = 0o666;
+        assert!(cfg.validate().is_err());
     }
 
     fn send_frame(socket: RawFd, fd: RawFd, descriptor: &AndroidDmabufDescriptor) {

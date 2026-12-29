@@ -1,22 +1,18 @@
 //! Container management for Android platform
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
+use tokio::sync::RwLock;
+use tracing::info;
 use uuid::Uuid;
 
 use super::{
     AndroidPlatformConfig, AndroidPlatformError, ContainerConfig, ContainerInstance,
-    ContainerState, ContainerStatus, NetworkConfig, NetworkConfig as SuperNetworkConfig,
-    NetworkMode, StorageConfig, StorageConfig as SuperStorageConfig, StorageDriver,
+    ContainerState, ContainerStatus,
 };
 
 /// Container manager for Android instances
@@ -363,10 +359,10 @@ impl ContainerManager {
         for line in output_str.lines() {
             if line.contains("inet ") {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Some(ip) = parts[1].split('/').next() {
-                        ips.push(ip.to_string());
-                    }
+                if parts.len() >= 2
+                    && let Some(ip) = parts[1].split('/').next()
+                {
+                    ips.push(ip.to_string());
                 }
             }
         }

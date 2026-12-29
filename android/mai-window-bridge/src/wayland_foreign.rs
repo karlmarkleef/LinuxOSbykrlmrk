@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
-use crate::{AndroidSurface, Size, SurfaceId, WindowBridgeError};
+use crate::Size;
 use anyhow::Result;
 use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
+use tracing::info;
 
 /// Wayland foreign surface manager (stub implementation)
 pub struct WaylandForeignManager {

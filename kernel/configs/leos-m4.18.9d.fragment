@@ -1,0 +1,61 @@
+# Mark Linux / LEOS — M4.18.9D kernel configuration fragment
+#
+# Target: Linux 6.6.164 (kernel/linux-gregkh)
+# Purpose: repair the LEOS target kernel so it can mount the live ISO root
+#          filesystem, run an overlay root, support containers, provide Binder
+#          IPC, and drive VMware virtual hardware.
+#
+# Apply (reproducible):
+#   scripts/kconfig/merge_config.sh -m -O <outdir> <base-config> \
+#       kernel/configs/leos-m4.18.9d.fragment
+#   make -C kernel/linux-gregkh KCONFIG_CONFIG=<outdir>/.config olddefconfig
+#
+# Do not add symbols that do not exist in this tree. ASHMEM and FS_BINDER are
+# not Linux 6.6 symbols; Android 14 uses memfd/ASharedMemory.
+
+# --- Live ISO root filesystems -------------------------------------------
+# Existing ISO builds/iso/Mark-Linux-0.0.3_dev-021226_11911-M4.17.1-hotfix2.iso
+# contains airootfs.sfs compressed with XZ (SquashFS compression id 4).
+CONFIG_SQUASHFS=y
+CONFIG_SQUASHFS_XZ=y
+CONFIG_SQUASHFS_XATTR=y
+# Current os/arch-base profiles build EROFS with -zlzma,109.
+CONFIG_EROFS_FS=y
+CONFIG_EROFS_FS_ZIP=y
+CONFIG_EROFS_FS_ZIP_LZMA=y
+# ArchISO writable live root.
+CONFIG_OVERLAY_FS=y
+
+# --- Namespaces, containers, LXC networking ------------------------------
+CONFIG_USER_NS=y
+CONFIG_MEMCG=y
+CONFIG_BRIDGE=y
+CONFIG_VETH=y
+
+# --- Android Binder -------------------------------------------------------
+# ANDROID_BINDER_IPC depends on MMU (already y); ANDROID_BINDERFS depends on it.
+CONFIG_ANDROID_BINDER_IPC=y
+CONFIG_ANDROID_BINDERFS=y
+CONFIG_ANDROID_BINDER_DEVICES="binder,hwbinder,vndbinder"
+
+# --- VMware virtual hardware ---------------------------------------------
+# DRM_VMWGFX depends on DRM && PCI && MMU && (X86 && HYPERVISOR_GUEST).
+# DRM_FBDEV_EMULATION selects FB_CORE; FRAMEBUFFER_CONSOLE needs FB_CORE.
+CONFIG_DRM_VMWGFX=y
+CONFIG_DRM_FBDEV_EMULATION=y
+CONFIG_FRAMEBUFFER_CONSOLE=y
+# VMXNET3 depends on PCI && INET && PAGE_SIZE_LESS_THAN_64KB.
+CONFIG_VMXNET3=y
+# VMWARE_PVSCSI depends on PCI && SCSI.
+CONFIG_VMWARE_PVSCSI=y
+# VMware absolute pointer (depends on MOUSE_PS2 && X86 && HYPERVISOR_GUEST).
+CONFIG_MOUSE_PS2_VMMOUSE=y
+
+# --- Generic graphics fallback -------------------------------------------
+# simpledrm provides a DRM/KMS driver for firmware/bootloader-provided
+# framebuffers (UEFI, VESA). On x86/UEFI systems, SYSFB_SIMPLEFB marks
+# the firmware framebuffer as a generic system framebuffer so simpledrm
+# can drive it. This enables basic display output on physical hardware
+# without requiring a GPU-specific driver.
+CONFIG_DRM_SIMPLEDRM=y
+CONFIG_SYSFB_SIMPLEFB=y

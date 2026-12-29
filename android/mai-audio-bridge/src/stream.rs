@@ -1,7 +1,6 @@
 //! Audio stream handling
 
-use crate::{AudioBridgeError, AudioBridgeResult, AudioFormat, AudioStream, DeviceDirection};
-use async_trait::async_trait;
+use crate::{AudioBridgeError, AudioBridgeResult, AudioFormat, DeviceDirection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;

@@ -8,6 +8,13 @@ fi
 # password field (not a weak default password) lets PAM's nullok path accept
 # the autologin session while keeping the account usable for recovery.
 /usr/bin/passwd -d mark >/dev/null 2>&1 || true
-if ! pgrep -x vmtoolsd >/dev/null 2>&1; then
-  /usr/bin/nohup /usr/bin/vmtoolsd >/dev/null 2>&1 &
+# Refresh freedesktop MIME and desktop caches so overlay-supplied entries
+# (including mark-apk.xml, mark-apk-installer.desktop, and mimeapps.list) are
+# active in the live session even though mkarchiso copies airootfs after
+# pacstrap hooks.
+if [[ -x /usr/bin/update-mime-database && -d /usr/share/mime ]]; then
+  /usr/bin/update-mime-database /usr/share/mime >/dev/null 2>&1 || true
+fi
+if [[ -x /usr/bin/update-desktop-database && -d /usr/share/applications ]]; then
+  /usr/bin/update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi

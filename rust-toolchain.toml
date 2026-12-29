@@ -1,0 +1,14 @@
+[toolchain]
+channel = "1.89.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-gnu"]
+
+[component.rustfmt]
+profile = "normal"
+
+[component.clippy]
+profile = "normal"
+
+[profile]
+rustfmt = true
+clippy = true

@@ -1,0 +1,56 @@
+{
+  "tool": "Android SDK build-tools 36.1.0 apksigner 0.9",
+  "source_archive": "https://dl.google.com/android/repository/build-tools_r36.1_linux.zip",
+  "source_archive_sha1": "936a0d6bd5ae3e2118a7567dddbc95ff67ed46e9",
+  "source_archive_sha256": "a7b5889e4a79fcf3b0976bef40d401f4240fb1eed891d9d91169da1111e11d78",
+  "fixtures": {
+    "ec-p256-v2v3.apk": {
+      "apk_sha256": "0ca863f08c60e3db93852275a766d1b43b5e871a5134135e889c55ed6955b6f9",
+      "signed": true,
+      "expected_scheme": "v2+v3",
+      "signer_cert_sha256": "c3c05eb85f67ceb44ab1d9eff89310fda07ea880178f5f2cf1b8d1ad0d63aec3"
+    },
+    "notes-v2v3.apk": {
+      "apk_sha256": "1c32f10cc5c406764f26781e5bb1a57a734c3035c211ff13e158da250f948b50",
+      "signed": true,
+      "expected_scheme": "v2+v3",
+      "signer_cert_sha256": "66b6e1079dee5bfa9fdfe20e1523c8cff169a968b5a5b40245453e606dcb997d"
+    },
+    "rsa-v2.apk": {
+      "apk_sha256": "600701a65d0999bf96f709930baa0fdd775263ef1175378ac6a09a7f524df546",
+      "signed": true,
+      "expected_scheme": "v2",
+      "signer_cert_sha256": "66b6e1079dee5bfa9fdfe20e1523c8cff169a968b5a5b40245453e606dcb997d"
+    },
+    "rsa-v2v3-different-signer-v2.apk": {
+      "apk_sha256": "d9937587f2a038adb6c2eb69090308f466697e0c00be19416370b25c19475d65",
+      "signed": true,
+      "expected_scheme": "v2+v3",
+      "signer_cert_sha256": "33b3e03a66ab205e183ab51eed6160bf573215734423ef668a39b33bf2f2de34"
+    },
+    "rsa-v2v3-update-v2.apk": {
+      "apk_sha256": "5721db331f2eeddd36b021ea607f732798355f31a41876f0f8efeb66c0e5e0cb",
+      "signed": true,
+      "expected_scheme": "v2+v3",
+      "signer_cert_sha256": "66b6e1079dee5bfa9fdfe20e1523c8cff169a968b5a5b40245453e606dcb997d"
+    },
+    "rsa-v2v3.apk": {
+      "apk_sha256": "79995b3d1f0c8d1adc110573bfd0008a7e280cb7fb9a729822ad1575c630ad9c",
+      "signed": true,
+      "expected_scheme": "v2+v3",
+      "signer_cert_sha256": "66b6e1079dee5bfa9fdfe20e1523c8cff169a968b5a5b40245453e606dcb997d"
+    },
+    "rsa-v3.apk": {
+      "apk_sha256": "5095ac8bc22db96fb53bc17a04e69059b34b1052b8da98ea913331e868e3a473",
+      "signed": true,
+      "expected_scheme": "v3",
+      "signer_cert_sha256": "66b6e1079dee5bfa9fdfe20e1523c8cff169a968b5a5b40245453e606dcb997d"
+    },
+    "unsigned.apk": {
+      "apk_sha256": "7d5f8edcf187cb3d846fe24d822f8b31eca4907db69dc11a96417e1ef31f8444",
+      "signed": false,
+      "expected_scheme": "unsigned",
+      "signer_cert_sha256": null
+    }
+  }
+}

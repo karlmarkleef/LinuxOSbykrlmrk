@@ -1,3 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
-exec /usr/bin/python3 /usr/share/marklinux/installer/gui.py
+if [[ -x /usr/local/bin/mark-installer-ui ]]; then
+  export QT_QUICK_CONTROLS_STYLE="${QT_QUICK_CONTROLS_STYLE:-Basic}"
+  export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+  exec /usr/local/bin/mark-installer-ui "$@"
+fi
+exec /usr/bin/python3 /usr/share/marklinux/installer/gui.py "$@"

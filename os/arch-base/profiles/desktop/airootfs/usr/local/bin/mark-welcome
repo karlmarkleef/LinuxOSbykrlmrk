@@ -18,7 +18,7 @@ while true; do
     "Audio Settings") pavucontrol & ;;
     "Display Settings") wdisplays & ;;
     "System Monitor") missioncenter & ;;
-    "Terminal") foot & ;;
+    "Terminal") leos-terminal & ;;
     "Quick Settings") mark-quick-settings & ;;
     "Continue to Desktop") exit 0 ;;
   esac

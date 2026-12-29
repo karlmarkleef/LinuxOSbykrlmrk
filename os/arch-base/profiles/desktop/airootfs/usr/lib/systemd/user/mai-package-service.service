@@ -1,0 +1,19 @@
+[Unit]
+Description=Mark Android Integration package service
+ConditionFileIsExecutable=/usr/local/bin/mai-package-service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/mai-package-service serve
+Environment=RUST_LOG=info
+UMask=0077
+Restart=no
+TimeoutStartSec=180
+TimeoutStopSec=30
+KillSignal=SIGINT
+KillMode=mixed
+StandardOutput=journal
+StandardError=journal
+
+# The service is started on demand by MAI desktop clients. A failed Waydroid
+# startup only fails this user unit and never delays or blocks the desktop boot.

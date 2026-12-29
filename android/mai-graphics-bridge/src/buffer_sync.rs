@@ -55,7 +55,7 @@ impl SyncFd {
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     return Ok(false);
                 }
-                return Err(GraphicsBridgeError::IpcError(err));
+                Err(GraphicsBridgeError::IpcError(err))
             }
             0 => Ok(false), // Timeout
             _ => {

@@ -1,18 +1,13 @@
 //! Application lifecycle management
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tokio::sync::RwLock;
 
-use super::{AppConfig, AppHandle, AppId, AppRuntimeInfo, AppState, MaiError, MaiResult, WindowId};
+use super::{AppHandle, AppId, WindowId};
 
 /// Application lifecycle manager
 pub struct AppLifecycleManager {
@@ -35,17 +30,16 @@ impl AppLifecycleManager {
     ) -> Result<Arc<AppHandle>, super::MaiError> {
         let app_id = config.app_id.clone();
 
-        // Check if app already exists
-        if self.apps.read().await.contains_key(&config.app_id) {
-            return Err(super::MaiError::AppAlreadyRunning(config.app_id.0));
-        }
-
         let handle = Arc::new(AppHandle::new(config.app_id.clone(), config.clone()));
-
-        self.apps
-            .write()
-            .await
-            .insert(config.app_id.clone(), handle.clone());
+        let mut apps = self.apps.write().await;
+        match apps.entry(app_id.clone()) {
+            Entry::Occupied(_) => {
+                return Err(super::MaiError::AppAlreadyRunning(app_id.0));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(handle.clone());
+            }
+        }
         Ok(handle)
     }
 
@@ -91,4 +85,29 @@ impl std::fmt::Debug for AppLifecycleManager {
     }
 }
 
-use std::collections::hash_map::Entry;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppConfig;
+
+    #[tokio::test]
+    async fn concurrent_create_app_rejects_duplicate_without_overwriting() {
+        let manager = AppLifecycleManager::new();
+        let config = AppConfig::default();
+
+        let (first, second) = tokio::join!(
+            manager.create_app(config.clone()),
+            manager.create_app(config),
+        );
+
+        assert_ne!(first.is_ok(), second.is_ok());
+        let winner = first
+            .as_ref()
+            .ok()
+            .or_else(|| second.as_ref().ok())
+            .unwrap();
+        let stored = manager.get_app(&winner.app_id).await.unwrap();
+        assert!(Arc::ptr_eq(winner, &stored));
+        assert_eq!(manager.app_count().await, 1);
+    }
+}

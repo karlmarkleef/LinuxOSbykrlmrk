@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Read-only Bluetooth Classic/BLE/BlueZ D-Bus validation CLI for Mark Linux / MAI."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+
+
+def _run(argv: list[str], timeout: float) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except OSError as exc:
+        return 127, "", str(exc)
+
+
+def collect(
+    timeout: float,
+    bridge_bin: str,
+    *,
+    bt_dir: pathlib.Path | None = None,
+) -> dict:
+    sys_bt_dir = bt_dir if bt_dir is not None else pathlib.Path("/sys/class/bluetooth")
+    adapters = sorted(p.name for p in sys_bt_dir.iterdir()) if sys_bt_dir.is_dir() else []
+
+    gdbus = shutil.which("gdbus")
+    bluetoothctl = shutil.which("bluetoothctl")
+    systemctl = shutil.which("systemctl")
+
+    bluetoothd_active = None
+    if systemctl:
+        rc, out, _ = _run([systemctl, "is-active", "bluetooth.service"], timeout)
+        bluetoothd_active = (rc == 0 and out.strip() == "active")
+
+    dbus_bluez_owned = None
+    if gdbus:
+        rc, out, _ = _run(
+            [
+                gdbus,
+                "call",
+                "--system",
+                "--timeout",
+                str(max(1, int(timeout))),
+                "--dest",
+                "org.freedesktop.DBus",
+                "--object-path",
+                "/org/freedesktop/DBus",
+                "--method",
+                "org.freedesktop.DBus.NameHasOwner",
+                "org.bluez",
+            ],
+            timeout + 1.0,
+        )
+        if rc == 0:
+            dbus_bluez_owned = (out.strip() == "(true,)")
+
+    bridge_path = (
+        shutil.which(bridge_bin)
+        if "/" not in bridge_bin
+        else (bridge_bin if pathlib.Path(bridge_bin).is_file() else None)
+    )
+    bridge_health = None
+    bridge_rc = None
+    if bridge_path:
+        bridge_rc, out, err = _run(
+            [bridge_path, "--health", "--timeout-secs", str(max(1, int(timeout)))],
+            timeout + 2.0,
+        )
+        try:
+            parsed = json.loads(out)
+            bridge_health = parsed if isinstance(parsed, dict) else {"error": f"invalid bridge JSON (rc={bridge_rc})"}
+        except json.JSONDecodeError:
+            bridge_health = {"error": err or out or f"rc={bridge_rc}"}
+
+    blockers: list[str] = []
+    if not adapters:
+        blockers.append("no Bluetooth HCI adapter found in /sys/class/bluetooth")
+    if bluetoothd_active is False:
+        blockers.append("bluetooth.service is not active")
+    if dbus_bluez_owned is not True:
+        if not gdbus:
+            blockers.append("gdbus not available to verify org.bluez D-Bus ownership")
+        elif dbus_bluez_owned is False:
+            blockers.append("org.bluez has no owner on system D-Bus")
+        else:
+            blockers.append("failed to query org.bluez ownership on system D-Bus")
+    if not bridge_path:
+        blockers.append(f"mai-bluetooth-bridge binary missing ({bridge_bin})")
+    else:
+        if not isinstance(bridge_health, dict) or bridge_health.get("adapter_powered") is not True:
+            blockers.append("BlueZ adapter not powered or unavailable")
+        if isinstance(bridge_health, dict) and bridge_health.get("error"):
+            blockers.append(f"mai-bluetooth-bridge health error: {bridge_health['error']}")
+
+    overall = (
+        "PASS"
+        if (
+            bool(adapters)
+            and bluetoothd_active is not False
+            and dbus_bluez_owned is True
+            and bool(bridge_path)
+            and isinstance(bridge_health, dict)
+            and bridge_health.get("adapter_powered") is True
+            and not bridge_health.get("error")
+        )
+        else "BLOCKED"
+    )
+    return {
+        "schema_version": 1,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "read_only": True,
+        "overall_status": overall,
+        "adapters": adapters,
+        "bluetoothd_active": bluetoothd_active,
+        "dbus_bluez_owned": dbus_bluez_owned,
+        "tools": {
+            "gdbus": bool(gdbus),
+            "bluetoothctl": bool(bluetoothctl),
+            "mai-bluetooth-bridge": bool(bridge_path),
+        },
+        "bridge_health": bridge_health,
+        "blockers": blockers,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Read-only MAI Bluetooth/BlueZ validation check")
+    p.add_argument("--timeout", type=float, default=5.0)
+    p.add_argument("--bridge-bin", default="mai-bluetooth-bridge")
+    p.add_argument("--json-out", type=pathlib.Path, default=None)
+    args = p.parse_args(argv)
+    if args.timeout <= 0:
+        print("error: --timeout must be positive", file=sys.stderr)
+        return 2
+    report = collect(args.timeout, args.bridge_bin)
+    rendered = json.dumps(report, indent=2)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if report["overall_status"] == "PASS" else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

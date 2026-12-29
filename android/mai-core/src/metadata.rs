@@ -1,16 +1,28 @@
 //! Application metadata and icon handling
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::Path;
 
 use anyhow::Result;
-use base64;
-use image::{DynamicImage, ImageFormat};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
-use super::{AppId, AppMetadata, MaiError, MaiResult};
+use super::{AppMetadata, MaiError};
+
+/// Values parsed from an `AndroidManifest.xml`:
+/// `(package, activity, version_name, version_code, label, icon_name,
+/// permissions, min_sdk, target_sdk)`.
+type ParsedAndroidManifest = (
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<Vec<String>>,
+    Option<i32>,
+    Option<i32>,
+);
 
 /// Extended application metadata with additional fields
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -50,8 +62,9 @@ impl Default for WindowBehavior {
 }
 
 /// Application startup mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StartupMode {
+    #[default]
     Normal,
     Minimized,
     Maximized,
@@ -59,39 +72,23 @@ pub enum StartupMode {
     Hidden,
 }
 
-impl Default for StartupMode {
-    fn default() -> Self {
-        StartupMode::Normal
-    }
-}
-
 /// Focus behavior
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FocusBehavior {
+    #[default]
     ClickToFocus,
     FocusFollowsMouse,
     StrictFocus,
 }
 
-impl Default for FocusBehavior {
-    fn default() -> Self {
-        FocusBehavior::ClickToFocus
-    }
-}
-
 /// Window stacking behavior
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StackingBehavior {
+    #[default]
     Normal,
     AlwaysOnTop,
     Below,
     Dock,
-}
-
-impl Default for StackingBehavior {
-    fn default() -> Self {
-        StackingBehavior::Normal
-    }
 }
 
 /// Resource profile for application
@@ -119,18 +116,13 @@ impl Default for ResourceProfile {
 }
 
 /// I/O priority
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum IoPriority {
     Idle,
     BestEffort,
+    #[default]
     Normal,
     RealTime,
-}
-
-impl Default for IoPriority {
-    fn default() -> Self {
-        IoPriority::Normal
-    }
 }
 
 /// Network bandwidth limit
@@ -189,7 +181,7 @@ impl Default for DesktopIntegration {
 }
 
 /// Desktop application category (freedesktop.org)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DesktopCategory {
     AudioVideo,
     Audio,
@@ -202,14 +194,9 @@ pub enum DesktopCategory {
     Office,
     Settings,
     System,
+    #[default]
     Utility,
     Other,
-}
-
-impl Default for DesktopCategory {
-    fn default() -> Self {
-        DesktopCategory::Utility
-    }
 }
 
 /// Desktop shortcut
@@ -249,12 +236,12 @@ pub mod icon {
     /// Convert to base64 data URI
     pub fn to_data_uri(img: &DynamicImage) -> Result<String, MaiError> {
         let bytes = to_png_bytes(img)?;
-        let encoded = base64::encode(&bytes);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
         Ok(format!("data:image/png;base64,{}", encoded))
     }
 
     /// Extract icon from APK
-    pub fn extract_from_apk(apk_path: &Path, icon_name: &str) -> Result<DynamicImage, MaiError> {
+    pub fn extract_from_apk(_apk_path: &Path, _icon_name: &str) -> Result<DynamicImage, MaiError> {
         // TODO: Implement APK icon extraction using zip crate
         Err(MaiError::ConfigError("Not implemented".to_string()))
     }
@@ -291,7 +278,7 @@ pub mod icon {
 /// APK metadata extraction
 pub mod apk {
     use super::*;
-    use std::collections::HashMap;
+
     use std::io::Read;
     use zip::ZipArchive;
 
@@ -320,6 +307,9 @@ pub mod apk {
         // Find icon
         let icon_data = extract_icon(&mut archive, &icon_name)?;
 
+        // Detect native ABIs from lib/<abi>/ entries
+        let abi_support = detect_native_abis(&archive);
+
         Ok(super::AppMetadata {
             package_name,
             activity_name,
@@ -331,41 +321,83 @@ pub mod apk {
             permissions: permissions.unwrap_or_default(),
             min_sdk_version: min_sdk.unwrap_or(0),
             target_sdk_version: target_sdk.unwrap_or(0),
-            supports_native_x86_64: false,
-            supports_native_arm64: false,
-            requires_arm_translation: false,
+            supports_native_x86_64: abi_support.supports_native_x86_64,
+            supports_native_x86: abi_support.supports_native_x86,
+            supports_native_arm64: abi_support.supports_native_arm64,
+            supports_native_arm32: abi_support.supports_native_arm32,
+            requires_arm_translation: abi_support.requires_arm_translation,
             icon_data,
+            signer_sha256: None,
         })
     }
 
+    struct NativeAbiSupport {
+        supports_native_x86_64: bool,
+        supports_native_x86: bool,
+        supports_native_arm64: bool,
+        supports_native_arm32: bool,
+        requires_arm_translation: bool,
+    }
+
+    fn detect_native_abis(archive: &ZipArchive<std::fs::File>) -> NativeAbiSupport {
+        let mut supports_native_x86_64 = false;
+        let mut supports_native_x86 = false;
+        let mut supports_native_arm64 = false;
+        let mut supports_native_arm32 = false;
+
+        for name in archive.file_names() {
+            let Some(rest) = name.strip_prefix("lib/") else {
+                continue;
+            };
+            let Some((abi, file)) = rest.split_once('/') else {
+                continue;
+            };
+            if file.is_empty() {
+                continue;
+            }
+            match abi {
+                "x86_64" => supports_native_x86_64 = true,
+                "x86" => supports_native_x86 = true,
+                "arm64-v8a" => supports_native_arm64 = true,
+                "armeabi-v7a" | "armeabi" => supports_native_arm32 = true,
+                _ => {}
+            }
+        }
+
+        let requires_arm_translation = !supports_native_x86_64
+            && (supports_native_arm64 || (supports_native_arm32 && !supports_native_x86));
+
+        NativeAbiSupport {
+            supports_native_x86_64,
+            supports_native_x86,
+            supports_native_arm64,
+            supports_native_arm32,
+            requires_arm_translation,
+        }
+    }
+
+    const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_ICON_BYTES: usize = 8 * 1024 * 1024;
+
     fn read_manifest(archive: &mut ZipArchive<std::fs::File>) -> Result<String, MaiError> {
-        let mut manifest_file = archive
+        let manifest_file = archive
             .by_name("AndroidManifest.xml")
             .map_err(|e| MaiError::ConfigError(format!("AndroidManifest.xml not found: {}", e)))?;
 
         let mut content = String::new();
         manifest_file
+            .take((MAX_MANIFEST_BYTES + 1) as u64)
             .read_to_string(&mut content)
             .map_err(|e| MaiError::ConfigError(format!("Failed to read manifest: {}", e)))?;
+        if content.len() > MAX_MANIFEST_BYTES {
+            return Err(MaiError::ConfigError(
+                "AndroidManifest.xml exceeds 16 MiB safety bound".to_string(),
+            ));
+        }
         Ok(content)
     }
 
-    fn parse_manifest(
-        xml: &str,
-    ) -> Result<
-        (
-            String,
-            String,
-            Option<String>,
-            Option<i32>,
-            Option<String>,
-            Option<String>,
-            Option<Vec<String>>,
-            Option<i32>,
-            Option<i32>,
-        ),
-        MaiError,
-    > {
+    fn parse_manifest(xml: &str) -> Result<ParsedAndroidManifest, MaiError> {
         use roxmltree::Document;
 
         let doc = Document::parse(xml)
@@ -379,8 +411,8 @@ pub mod apk {
             .to_string();
 
         let mut activity_name = String::new();
-        let mut version_name = None;
-        let mut version_code = None;
+        let version_name = None;
+        let version_code = None;
         let mut label = None;
         let mut icon_name = None;
         let mut permissions = Vec::new();
@@ -402,10 +434,7 @@ pub mod apk {
         // Parse application
         for elem in root.descendants() {
             if elem.tag_name().name() == "application" {
-                label = elem
-                    .attribute("android:label")
-                    .or_else(|| elem.attribute("android:label"))
-                    .map(|s| s.to_string());
+                label = elem.attribute("android:label").map(|s| s.to_string());
                 icon_name = elem.attribute("android:icon").map(|s| {
                     s.trim_start_matches('@')
                         .trim_start_matches("drawable/")
@@ -413,16 +442,14 @@ pub mod apk {
                 });
             }
 
-            if elem.tag_name().name() == "activity" {
-                if activity_name.is_empty() {
-                    activity_name = elem.attribute("android:name").unwrap_or("").to_string();
-                }
+            if elem.tag_name().name() == "activity" && activity_name.is_empty() {
+                activity_name = elem.attribute("android:name").unwrap_or("").to_string();
             }
 
-            if elem.tag_name().name() == "uses-permission" {
-                if let Some(name) = elem.attribute("android:name") {
-                    permissions.push(name.to_string());
-                }
+            if elem.tag_name().name() == "uses-permission"
+                && let Some(name) = elem.attribute("android:name")
+            {
+                permissions.push(name.to_string());
             }
         }
 
@@ -460,10 +487,16 @@ pub mod apk {
             ];
 
             for path in paths {
-                if let Ok(mut file) = archive.by_name(&path) {
+                if let Ok(file) = archive.by_name(&path) {
                     let mut data = Vec::new();
-                    file.read_to_end(&mut data)
+                    file.take((MAX_ICON_BYTES + 1) as u64)
+                        .read_to_end(&mut data)
                         .map_err(|e| MaiError::ConfigError(e.to_string()))?;
+                    if data.len() > MAX_ICON_BYTES {
+                        return Err(MaiError::ConfigError(
+                            "APK icon entry exceeds 8 MiB safety bound".to_string(),
+                        ));
+                    }
                     return Ok(Some(data));
                 }
             }
@@ -500,7 +533,6 @@ pub mod icon_utils {
             ("hdpi", 72),
             ("xhdpi", 96),
             ("xxhdpi", 144),
-            ("xxhdpi", 192),
             ("xxxhdpi", 192),
         ];
 
@@ -517,5 +549,153 @@ pub mod icon_utils {
         }
 
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{apk, icon_utils};
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_test_apk(dir: &TempDir, name: &str, lib_entries: &[&str]) -> std::path::PathBuf {
+        let apk_path = dir.path().join(name);
+        let file = std::fs::File::create(&apk_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let options =
+            zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+
+        writer.start_file("AndroidManifest.xml", options).unwrap();
+        writer
+            .write_all(
+                br#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.abi">
+                    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+                    <application android:label="ABI Test">
+                        <activity android:name="com.example.abi.MainActivity" />
+                    </application>
+                </manifest>"#,
+            )
+            .unwrap();
+
+        for entry in lib_entries {
+            writer.start_file(*entry, options).unwrap();
+            writer.write_all(b"\x7fELF").unwrap();
+        }
+        writer.finish().unwrap();
+        apk_path
+    }
+
+    #[test]
+    fn icon_set_contains_five_distinct_android_densities() {
+        let img = image::DynamicImage::new_rgba8(256, 256);
+        let set = icon_utils::create_icon_set(img).unwrap();
+        assert_eq!(set.len(), 5);
+        for density in ["mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"] {
+            assert!(set.contains_key(density), "missing density {density}");
+        }
+        let xxhdpi = image::load_from_memory(&set["xxhdpi"]).unwrap();
+        assert_eq!(xxhdpi.width(), 144);
+        assert_eq!(xxhdpi.height(), 144);
+    }
+
+    #[test]
+    fn extract_metadata_detects_all_abi_combinations() {
+        let dir = TempDir::new().unwrap();
+
+        let arm32_v7a = apk::extract_metadata(&write_test_apk(
+            &dir,
+            "arm32_v7a.apk",
+            &["lib/armeabi-v7a/liba.so"],
+        ))
+        .unwrap();
+        assert!(!arm32_v7a.supports_native_x86_64);
+        assert!(!arm32_v7a.supports_native_x86);
+        assert!(!arm32_v7a.supports_native_arm64);
+        assert!(arm32_v7a.supports_native_arm32);
+        assert!(arm32_v7a.requires_arm_translation);
+
+        let arm32_legacy = apk::extract_metadata(&write_test_apk(
+            &dir,
+            "arm32_legacy.apk",
+            &["lib/armeabi/liba.so"],
+        ))
+        .unwrap();
+        assert!(!arm32_legacy.supports_native_x86_64);
+        assert!(!arm32_legacy.supports_native_x86);
+        assert!(!arm32_legacy.supports_native_arm64);
+        assert!(arm32_legacy.supports_native_arm32);
+        assert!(arm32_legacy.requires_arm_translation);
+
+        let arm64 = apk::extract_metadata(&write_test_apk(
+            &dir,
+            "arm64.apk",
+            &["lib/arm64-v8a/liba.so"],
+        ))
+        .unwrap();
+        assert!(!arm64.supports_native_x86_64);
+        assert!(!arm64.supports_native_x86);
+        assert!(arm64.supports_native_arm64);
+        assert!(!arm64.supports_native_arm32);
+        assert!(arm64.requires_arm_translation);
+
+        let dual_arm = apk::extract_metadata(&write_test_apk(
+            &dir,
+            "dual_arm.apk",
+            &["lib/arm64-v8a/liba.so", "lib/armeabi-v7a/liba.so"],
+        ))
+        .unwrap();
+        assert!(!dual_arm.supports_native_x86_64);
+        assert!(!dual_arm.supports_native_x86);
+        assert!(dual_arm.supports_native_arm64);
+        assert!(dual_arm.supports_native_arm32);
+        assert!(dual_arm.requires_arm_translation);
+
+        let x86 =
+            apk::extract_metadata(&write_test_apk(&dir, "x86.apk", &["lib/x86/liba.so"])).unwrap();
+        assert!(!x86.supports_native_x86_64);
+        assert!(x86.supports_native_x86);
+        assert!(!x86.supports_native_arm64);
+        assert!(!x86.supports_native_arm32);
+        assert!(!x86.requires_arm_translation);
+
+        let x86_64 =
+            apk::extract_metadata(&write_test_apk(&dir, "x86_64.apk", &["lib/x86_64/liba.so"]))
+                .unwrap();
+        assert!(x86_64.supports_native_x86_64);
+        assert!(!x86_64.supports_native_x86);
+        assert!(!x86_64.supports_native_arm64);
+        assert!(!x86_64.supports_native_arm32);
+        assert!(!x86_64.requires_arm_translation);
+
+        let mixed = apk::extract_metadata(&write_test_apk(
+            &dir,
+            "mixed.apk",
+            &["lib/armeabi-v7a/liba.so", "lib/x86/liba.so"],
+        ))
+        .unwrap();
+        assert!(!mixed.supports_native_x86_64);
+        assert!(mixed.supports_native_x86);
+        assert!(!mixed.supports_native_arm64);
+        assert!(mixed.supports_native_arm32);
+        assert!(!mixed.requires_arm_translation);
+
+        let arm64_x86 = apk::extract_metadata(&write_test_apk(
+            &dir,
+            "arm64_x86.apk",
+            &["lib/arm64-v8a/liba.so", "lib/x86/liba.so"],
+        ))
+        .unwrap();
+        assert!(!arm64_x86.supports_native_x86_64);
+        assert!(arm64_x86.supports_native_x86);
+        assert!(arm64_x86.supports_native_arm64);
+        assert!(!arm64_x86.supports_native_arm32);
+        assert!(arm64_x86.requires_arm_translation);
+
+        let pure_java = apk::extract_metadata(&write_test_apk(&dir, "pure_java.apk", &[])).unwrap();
+        assert!(!pure_java.supports_native_x86_64);
+        assert!(!pure_java.supports_native_x86);
+        assert!(!pure_java.supports_native_arm64);
+        assert!(!pure_java.supports_native_arm32);
+        assert!(!pure_java.requires_arm_translation);
     }
 }

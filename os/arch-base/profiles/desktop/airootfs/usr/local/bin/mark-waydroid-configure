@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# Idempotent Waydroid GPU auto-configurator, LXC hook repair, and host runtime
+# probe (GPU / BinderFS single-mount / TPM 2.0) for Mark Linux / MAI.
+set -Eeuo pipefail
+
+mode_probe=0
+mode_apply=0
+waydroid_dir="/var/lib/waydroid"
+dri_dir="/dev/dri"
+sys_drm_dir="/sys/class/drm"
+dev_dir="/dev"
+mountinfo_path="/proc/self/mountinfo"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --probe-json)      mode_probe=1; shift ;;
+    --apply)           mode_apply=1; shift ;;
+    --waydroid-dir)    waydroid_dir="${2:-}"; shift 2 ;;
+    --dri-dir)         dri_dir="${2:-}"; shift 2 ;;
+    --sys-drm-dir)     sys_drm_dir="${2:-}"; shift 2 ;;
+    --dev-dir)         dev_dir="${2:-}"; shift 2 ;;
+    --mountinfo-path)  mountinfo_path="${2:-}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: mark-waydroid-configure [--probe-json] [--apply] [--waydroid-dir DIR]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if (( mode_probe == 0 && mode_apply == 0 )); then
+  mode_probe=1
+fi
+
+PYTHONDONTWRITEBYTECODE=1 python3 -B - \
+  "$mode_apply" \
+  "$waydroid_dir" \
+  "$dri_dir" \
+  "$sys_drm_dir" \
+  "$dev_dir" \
+  "$mountinfo_path" <<'PY'
+import configparser
+import json
+import os
+import pathlib
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+mode_apply = sys.argv[1] == "1"
+waydroid_dir = pathlib.Path(sys.argv[2])
+dri_dir = pathlib.Path(sys.argv[3])
+sys_drm_dir = pathlib.Path(sys.argv[4])
+dev_dir = pathlib.Path(sys.argv[5])
+mountinfo_path = pathlib.Path(sys.argv[6])
+
+DIRECT_HW_DRIVERS = {
+    "amdgpu": "radeon",
+    "radeon": "radeon",
+    "i915": "intel",
+    "xe": "intel",
+}
+VIRTIO_DRIVERS = {"virtio-pci", "virtio_gpu"}
+SOFTWARE_ONLY_DRIVERS = {
+    "nvidia",
+    "nouveau",
+    "vmwgfx",
+    "bochs",
+    "bochs-drm",
+    "qxl",
+    "simpledrm",
+    "cirrus",
+    "vboxvideo",
+    "hyperv_drm",
+    "ast",
+    "mgag200",
+}
+
+
+def read_uevent_driver(render_name: str) -> str | None:
+    uevent_path = sys_drm_dir / render_name / "device" / "uevent"
+    try:
+        text = uevent_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith("DRIVER="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def confirm_virtio_3d() -> bool:
+    eglinfo = shutil.which("eglinfo")
+    if not eglinfo:
+        return False
+    try:
+        proc = subprocess.run(
+            [eglinfo, "-B"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+    combined = (proc.stdout + "\n" + proc.stderr).lower()
+    if "virgl" in combined and "llvmpipe" not in combined and "softpipe" not in combined:
+        return True
+    return False
+
+
+def probe_gpu() -> dict:
+    detected = []
+    selected_node = None
+    selected_driver = None
+    selected_vulkan = None
+
+    candidates = []
+    if dri_dir.is_dir():
+        try:
+            for entry in sorted(os.scandir(dri_dir), key=lambda e: e.name):
+                if not re.fullmatch(r"renderD\d+", entry.name):
+                    continue
+                node_path = dri_dir / entry.name
+                try:
+                    st = os.stat(node_path)
+                except OSError:
+                    continue
+                # On real /dev/dri require a char device; allow synthetic files only when overridden in tests.
+                if dri_dir == pathlib.Path("/dev/dri") and not stat.S_ISCHR(st.st_mode):
+                    continue
+                candidates.append((entry.name, node_path))
+        except OSError:
+            pass
+
+    for name, node_path in candidates:
+        driver = read_uevent_driver(name)
+        info = {
+            "render_node": str(node_path),
+            "driver": driver,
+            "supported_hw_3d": False,
+        }
+        if driver in DIRECT_HW_DRIVERS:
+            info["supported_hw_3d"] = True
+            if selected_node is None:
+                selected_node = str(node_path)
+                selected_driver = driver
+                selected_vulkan = DIRECT_HW_DRIVERS[driver]
+        elif driver in VIRTIO_DRIVERS:
+            if confirm_virtio_3d():
+                info["supported_hw_3d"] = True
+                if selected_node is None:
+                    selected_node = str(node_path)
+                    selected_driver = driver
+                    selected_vulkan = None
+        elif driver in SOFTWARE_ONLY_DRIVERS or driver is None:
+            info["supported_hw_3d"] = False
+        detected.append(info)
+
+    if selected_node is not None:
+        props = {
+            "ro.hardware.gralloc": "gbm",
+            "ro.hardware.egl": "mesa",
+            "gralloc.gbm.device": selected_node,
+        }
+        if selected_vulkan:
+            props["ro.hardware.vulkan"] = selected_vulkan
+        return {
+            "gpu_mode": "hardware_gbm_mesa",
+            "hardware_accelerated": True,
+            "selected_render_node": selected_node,
+            "selected_driver": selected_driver,
+            "detected_render_nodes": detected,
+            "properties": props,
+        }
+
+    return {
+        "gpu_mode": "software_swiftshader",
+        "hardware_accelerated": False,
+        "selected_render_node": None,
+        "selected_driver": detected[0]["driver"] if detected else None,
+        "detected_render_nodes": detected,
+        "properties": {
+            "ro.hardware.gralloc": "default",
+            "ro.hardware.egl": "swiftshader",
+        },
+    }
+
+
+def is_char_dev(path: pathlib.Path) -> bool:
+    try:
+        return stat.S_ISCHR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def probe_binderfs() -> dict:
+    mount_count = 0
+    try:
+        for line in mountinfo_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if " - " not in line:
+                continue
+            left, right = line.split(" - ", 1)
+            lf = left.split()
+            rf = right.split()
+            if len(lf) >= 5 and rf and lf[4] == "/dev/binderfs" and rf[0] == "binder":
+                mount_count += 1
+    except OSError:
+        mount_count = 0
+
+    anbox_ready = is_char_dev(dev_dir / "anbox-binder") or is_char_dev(dev_dir / "binderfs/anbox-binder")
+    logs_available = (dev_dir / "binderfs/binder_logs/stats").is_file()
+    return {
+        "mount_count": mount_count,
+        "single_mount_ok": mount_count == 1,
+        "anbox_binder_ready": anbox_ready,
+        "binder_logs_available": logs_available,
+    }
+
+
+def probe_tpm2() -> dict:
+    tpmrm0 = is_char_dev(dev_dir / "tpmrm0")
+    tpm0 = is_char_dev(dev_dir / "tpm0")
+    return {
+        "present": tpmrm0 or tpm0,
+        "tpmrm0": tpmrm0,
+        "tpm0": tpm0,
+    }
+
+
+def atomic_write_text(path: pathlib.Path, content: str, mode: int = 0o644) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def apply_config(gpu_info: dict) -> dict:
+    actions = {
+        "waydroid_cfg_updated": False,
+        "waydroid_base_prop_updated": False,
+        "lxc_post_stop_fixed": False,
+        "notes": [],
+    }
+    props = dict(gpu_info["properties"])
+    remove_keys: set[str] = set()
+    if not gpu_info["hardware_accelerated"]:
+        remove_keys.update({"gralloc.gbm.device", "ro.hardware.vulkan"})
+    elif "ro.hardware.vulkan" not in props:
+        remove_keys.add("ro.hardware.vulkan")
+
+    multi_windows_val = "true"
+    cfg_path = waydroid_dir / "waydroid.cfg"
+    if os.path.lexists(cfg_path):
+        st = os.lstat(cfg_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"Refusing symlink or non-regular waydroid.cfg: {cfg_path}")
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = str  # type: ignore[assignment]
+        parser.read(cfg_path, encoding="utf-8")
+        if not parser.has_section("properties"):
+            parser.add_section("properties")
+        for k, v in props.items():
+            parser.set("properties", k, v)
+        for rk in remove_keys:
+            parser.remove_option("properties", rk)
+        if not parser.has_option("properties", "persist.waydroid.multi_windows"):
+            parser.set("properties", "persist.waydroid.multi_windows", "true")
+        multi_windows_val = parser.get("properties", "persist.waydroid.multi_windows").strip() or "true"
+
+        from io import StringIO
+
+        buf = StringIO()
+        parser.write(buf)
+        atomic_write_text(cfg_path, buf.getvalue(), stat.S_IMODE(st.st_mode) or 0o644)
+        actions["waydroid_cfg_updated"] = True
+    else:
+        actions["notes"].append(f"{cfg_path} not present; run 'sudo waydroid init' before --apply")
+
+    base_prop_path = waydroid_dir / "waydroid_base.prop"
+    if os.path.lexists(base_prop_path):
+        pst = os.lstat(base_prop_path)
+        if stat.S_ISLNK(pst.st_mode) or not stat.S_ISREG(pst.st_mode):
+            raise SystemExit(f"Refusing symlink or non-regular waydroid_base.prop: {base_prop_path}")
+        base_props_to_sync = {**props, "persist.waydroid.multi_windows": multi_windows_val}
+        lines = base_prop_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        out_lines: list[str] = []
+        seen_keys: set[str] = set()
+        for line in lines:
+            stripped = line.strip()
+            if "=" in stripped and not stripped.startswith("#"):
+                key = stripped.split("=", 1)[0].strip()
+                if key in remove_keys:
+                    continue
+                if key in base_props_to_sync:
+                    if key not in seen_keys:
+                        out_lines.append(f"{key}={base_props_to_sync[key]}")
+                        seen_keys.add(key)
+                    continue
+            out_lines.append(line)
+        for k, v in base_props_to_sync.items():
+            if k not in seen_keys:
+                out_lines.append(f"{k}={v}")
+        atomic_write_text(
+            base_prop_path,
+            "\n".join(out_lines) + "\n",
+            stat.S_IMODE(pst.st_mode) or 0o644,
+        )
+        actions["waydroid_base_prop_updated"] = True
+
+    for lxc_rel in ("lxc/waydroid/config", "lxc/waydroid/config_base"):
+        lxc_path = waydroid_dir / lxc_rel
+        if os.path.lexists(lxc_path):
+            lst = os.lstat(lxc_path)
+            if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+                raise SystemExit(f"Refusing symlink or non-regular LXC config: {lxc_path}")
+            original = lxc_path.read_text(encoding="utf-8", errors="replace")
+            updated, count = re.subn(
+                r"(?m)^(\s*lxc\.hook\.post-stop\s*=\s*)/dev/null\s*$",
+                r"\1/bin/true",
+                original,
+            )
+            if count > 0 and updated != original:
+                atomic_write_text(lxc_path, updated, stat.S_IMODE(lst.st_mode) or 0o644)
+                actions["lxc_post_stop_fixed"] = True
+
+    return actions
+
+
+gpu_report = probe_gpu()
+report = {
+    "schema_version": 1,
+    **gpu_report,
+    "binderfs": probe_binderfs(),
+    "tpm2": probe_tpm2(),
+}
+if mode_apply:
+    report["applied"] = apply_config(gpu_report)
+
+print(json.dumps(report, indent=2, sort_keys=False))
+PY

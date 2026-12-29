@@ -16,10 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
+use tokio::sync::RwLock;
+use tracing::{debug, error, info};
 
 /// Hyprland IPC error
 #[derive(Debug, thiserror::Error)]
@@ -144,7 +144,7 @@ impl HyprlandIPC {
             let guard = self.stream.read().await;
             guard
                 .as_ref()
-                .ok_or_else(|| HyprlandIPCError::Disconnected)?
+                .ok_or(HyprlandIPCError::Disconnected)?
                 .try_clone()
                 .map_err(|e| HyprlandIPCError::IPCError(format!("{e}")))?
         };
@@ -152,7 +152,7 @@ impl HyprlandIPC {
         let tokio_stream = UnixStream::from_std(std_stream)
             .map_err(|e| HyprlandIPCError::IPCError(format!("{e}")))?;
 
-        let (mut reader, mut writer) = tokio_stream.into_split();
+        let (reader, mut writer) = tokio_stream.into_split();
 
         use tokio::io::AsyncWriteExt;
         writer
@@ -194,7 +194,7 @@ impl HyprlandIPC {
             let guard = self.stream.read().await;
             guard
                 .as_ref()
-                .ok_or_else(|| HyprlandIPCError::Disconnected)?
+                .ok_or(HyprlandIPCError::Disconnected)?
                 .try_clone()
                 .map_err(|e| HyprlandIPCError::IPCError(format!("{e}")))?
         };
@@ -285,11 +285,9 @@ pub fn parse_hyprland_event(line: &str) -> Option<HyprlandEvent> {
         "workspace" => {
             // Format: workspace>>{"id":1}
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(data) {
-                if let Some(id) = val.get("id").and_then(|v| v.as_i64()) {
-                    Some(HyprlandEvent::Workspace { id: id as i32 })
-                } else {
-                    None
-                }
+                val.get("id")
+                    .and_then(|v| v.as_i64())
+                    .map(|id| HyprlandEvent::Workspace { id: id as i32 })
             } else {
                 None
             }

@@ -1,0 +1,422 @@
+#!/usr/bin/python3
+"""Review MAI-inspected APK metadata before submitting an install or update request."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+UNIT = "mai-package-service.service"
+PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
+PERMISSION_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z][A-Za-z0-9_-]*)+$")
+SHA256_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
+UNSUPPORTED_BUNDLE_MESSAGES = {
+    ".apks": "Android APK set bundles (.apks) are not supported; provide a single standalone APK.",
+    ".xapk": "XAPK split bundles (.xapk) are not supported; provide a single standalone APK.",
+    ".apkm": "APKM split bundles (.apkm) are not supported; provide a single standalone APK.",
+    ".aab": "Android App Bundles (.aab) are publishing archives, not installable standalone APKs.",
+}
+
+
+def has_graphical_display() -> bool:
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
+def is_interactive_tty() -> bool:
+    try:
+        return sys.stdin.isatty() and sys.stdout.isatty()
+    except OSError:
+        return False
+
+
+def use_tty_fallback() -> bool:
+    return is_interactive_tty() and (not shutil.which("zenity") or not has_graphical_display())
+
+
+def fail(message: str, status: int = 1) -> int:
+    if shutil.which("zenity") and not use_tty_fallback():
+        subprocess.run(
+            ["zenity", "--error", "--no-markup", "--title=MAI APK Review", f"--text={message}"],
+            check=False,
+        )
+    print(message, file=sys.stderr)
+    return status
+
+
+def request(*args: str, timeout: int = 20) -> dict:
+    result = subprocess.run(
+        ["mai-package-service", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "MAI request failed")
+    try:
+        envelope = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"MAI returned malformed JSON: {error}") from error
+    if envelope.get("ok") is not True:
+        detail = envelope.get("error", {}).get("message", "unknown MAI error")
+        raise RuntimeError(detail)
+    return envelope
+
+
+def service_diagnostics() -> str:
+    try:
+        diagnostic = subprocess.run(
+            ["journalctl", "--user", "-u", UNIT, "-n", "12", "--no-pager"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return diagnostic.stdout.strip()
+
+
+def start_service() -> None:
+    try:
+        request("status", timeout=3)
+        return
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+
+    if not shutil.which("systemctl"):
+        raise RuntimeError(
+            "MAI package service is not running and systemd user manager (systemctl) is unavailable. "
+            "Start 'mai-package-service serve' or enable your systemd user session."
+        )
+    started = subprocess.run(
+        ["systemctl", "--user", "start", UNIT],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    if started.returncode:
+        detail = started.stderr.strip() or started.stdout.strip()
+        logs = service_diagnostics()
+        raise RuntimeError(
+            f"MAI package service is not running and systemd could not start {UNIT}: {detail}"
+            + (f"\n\nRecent service log:\n{logs}" if logs else "")
+        )
+    deadline = time.monotonic() + 120
+    last_error = "service socket is not ready"
+    while time.monotonic() < deadline:
+        try:
+            request("status", timeout=3)
+            return
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            last_error = str(error)
+        active = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", UNIT], check=False
+        )
+        if active.returncode:
+            break
+        time.sleep(0.25)
+
+    details = service_diagnostics()
+    raise RuntimeError(
+        f"MAI service did not become ready: {last_error}"
+        + (f"\n\nRecent service log:\n{details}" if details else "")
+    )
+
+
+def clean(value: object, fallback: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return fallback
+    normalized = " ".join(value.split())
+    safe = "".join(
+        character
+        for character in normalized
+        if character.isprintable() and character not in "\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+    )
+    return safe[:512] or fallback
+
+
+def validate_standalone_path(path: Path) -> None:
+    raw = str(path)
+    if not raw or "\x00" in raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise RuntimeError("APK path contains invalid control characters.")
+    if ".." in path.parts:
+        raise RuntimeError("APK path must not contain parent directory traversal ('..').")
+    suffix = path.suffix.lower()
+    if suffix in UNSUPPORTED_BUNDLE_MESSAGES:
+        raise RuntimeError(UNSUPPORTED_BUNDLE_MESSAGES[suffix])
+
+
+def validate_existing_apk_file(path: Path) -> Path:
+    validate_standalone_path(path)
+    absolute = path if path.is_absolute() else Path(os.getcwd()) / path
+    if ".." in absolute.parts:
+        raise RuntimeError("APK path must not contain parent directory traversal ('..').")
+    try:
+        lstat_info = os.lstat(absolute)
+    except FileNotFoundError as error:
+        raise RuntimeError(f"APK file does not exist: {path}") from error
+    except OSError as error:
+        raise RuntimeError(f"Cannot access APK file {path}: {error}") from error
+    if stat.S_ISLNK(lstat_info.st_mode):
+        raise RuntimeError(f"Refusing symlinked APK path: {path}")
+    if not stat.S_ISREG(lstat_info.st_mode):
+        raise RuntimeError(f"APK path is not a regular file: {path}")
+    # Also ensure no parent directory component is a symlink escape.
+    probe = Path(absolute.anchor) if absolute.anchor else Path("/")
+    for part in absolute.parts[1:-1]:
+        probe = probe / part
+        try:
+            parent_stat = os.lstat(probe)
+        except OSError as error:
+            raise RuntimeError(f"Cannot verify parent directory {probe}: {error}") from error
+        if stat.S_ISLNK(parent_stat.st_mode):
+            raise RuntimeError(f"Refusing APK path traversing symlinked directory: {probe}")
+    return absolute
+
+
+def parse_cli_args(argv: list[str]) -> tuple[str, Path]:
+    args = argv[1:]
+    mode = "install"
+    if args and args[0] == "--update":
+        mode = "update"
+        args = args[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    elif args and args[0].startswith("-"):
+        raise ValueError("Usage: mark-apk-review-install [--update] [--] APK")
+    if len(args) != 1 or not args[0]:
+        raise ValueError("Usage: mark-apk-review-install [--update] [--] APK")
+    return mode, Path(args[0]).expanduser()
+
+
+def validate_inspection(info: object) -> tuple[dict, list[str]]:
+    if not isinstance(info, dict):
+        raise RuntimeError("MAI inspection did not return APK metadata")
+    package = info.get("package_name")
+    if not isinstance(package, str) or len(package) > 255 or not PACKAGE_RE.fullmatch(package):
+        raise RuntimeError("APK has a missing or malformed package identity")
+    digest = info.get("sha256")
+    if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
+        raise RuntimeError("MAI inspection returned a missing or malformed APK SHA-256")
+    permissions = info.get("requested_permissions")
+    if not isinstance(permissions, list) or any(
+        not isinstance(permission, str)
+        or len(permission) > 255
+        or not PERMISSION_RE.fullmatch(permission)
+        for permission in permissions
+    ) or len(permissions) > 256:
+        raise RuntimeError("APK permission metadata is malformed")
+    signer = info.get("signer_sha256")
+    if signer is not None and (not isinstance(signer, str) or not SHA256_RE.fullmatch(signer)):
+        raise RuntimeError("MAI inspection returned a malformed signer certificate SHA-256")
+    return info, permissions
+
+
+def inspect(path: Path) -> tuple[dict, list[str]]:
+    validate_standalone_path(path)
+    response = request("inspect", "--", str(path), timeout=60)
+    return validate_inspection(response.get("data"))
+
+
+def extract_signer_sha256(info: dict) -> str | None:
+    direct = info.get("signer_sha256")
+    if isinstance(direct, str) and SHA256_RE.fullmatch(direct):
+        return direct.lower()
+    signature = info.get("signature")
+    if isinstance(signature, dict) and "Verified" in signature:
+        details = signature["Verified"]
+        verifier = details.get("verifier") if isinstance(details, dict) else None
+        if isinstance(verifier, str):
+            match = re.search(r"(?:^|;)signer=([A-Fa-f0-9]{64})(?:;|$)", verifier)
+            if match:
+                return match.group(1).lower()
+    return None
+
+
+def signature_text(value: object) -> tuple[str, bool]:
+    if value == "Unsupported":
+        return "Not verified: this APK signature format is unsupported.", False
+    if isinstance(value, dict) and "Verified" in value:
+        details = value["Verified"]
+        verifier = details.get("verifier") if isinstance(details, dict) else None
+        verifier_text = clean(verifier, "APK signature verifier")
+        scheme = "APK signature"
+        match = re.search(r"(?:^|;)scheme=([^;]+)", verifier_text)
+        if match:
+            scheme = clean(match.group(1), scheme)
+        return f"Verified: {scheme} signature checked successfully.\nVerifier details: {verifier_text}", True
+    if isinstance(value, dict) and "Invalid" in value:
+        reason = clean(value["Invalid"], "signature verification failed")
+        return f"Invalid: {reason}", False
+    return "Not verified: MAI returned an unknown signature status.", False
+
+
+def build_review_text(info: dict, permissions: list[str], mode: str) -> tuple[str, bool]:
+    signature, verified = signature_text(info.get("signature"))
+    label = clean(info.get("label"), "Unknown application")
+    version = clean(info.get("version_name"), "Unknown")
+    version_code = info.get("version_code")
+    version_code_text = str(version_code) if isinstance(version_code, int) else "Unknown"
+    min_sdk = info.get("min_sdk_version")
+    target_sdk = info.get("target_sdk_version")
+    sdk_text = (
+        f"min API {min_sdk if isinstance(min_sdk, int) else 'Unknown'}, "
+        f"target API {target_sdk if isinstance(target_sdk, int) else 'Unknown'}"
+    )
+    raw_abis = info.get("supported_abis")
+    if isinstance(raw_abis, list) and raw_abis:
+        abis_text = ", ".join(clean(abi, "unknown") for abi in raw_abis[:8])
+        if info.get("needs_arm_translation") is True:
+            abis_text += " (requires ARM translation on x86_64)"
+    else:
+        abis_text = "Architecture-independent (no native libraries)"
+    signer_sha256 = extract_signer_sha256(info) or "None (unverified)"
+    permission_text = "\n".join(f"  • {permission}" for permission in permissions)
+    if not permission_text:
+        permission_text = "  None requested"
+    action_header = (
+        "APK update metadata, signing continuity, and permission review."
+        if mode == "update"
+        else "APK metadata, signature, and permission review."
+    )
+    continuity_note = (
+        "\nUpdate policy: MAI enforces signing continuity against the installed package's recorded signer and blocks downgrades."
+        if mode == "update"
+        else ""
+    )
+    text = (
+        f"{action_header}\n\n"
+        f"Application: {label}\n"
+        f"Package: {info['package_name']}\n"
+        f"Version: {version} (code {version_code_text})\n"
+        f"Android SDK: {sdk_text}\n"
+        f"Native ABIs: {abis_text}\n"
+        f"Launcher activity: {clean(info.get('launcher_activity'), 'None discovered')}\n"
+        f"APK SHA-256: {clean(info.get('sha256'), 'Unknown')}\n"
+        f"Signer cert SHA-256: {signer_sha256}\n"
+        f"Signature: {signature}\n\n"
+        f"Android permissions requested by this APK ({len(permissions)}):\n{permission_text}\n\n"
+        "Current Android grants: not queried by MAI. Requested permissions shown above are NOT automatically granted; Android Package Manager remains the sole authority for install-time and runtime permission grants."
+        f"{continuity_note}"
+    )
+    return text, verified
+
+
+def build_service_args(mode: str, apk: Path, info: dict, permissions: list[str]) -> list[str]:
+    if mode not in ("install", "update"):
+        raise ValueError(f"unsupported review mode: {mode}")
+    args = [
+        mode,
+        "--expected-package",
+        info["package_name"],
+        "--expected-sha256",
+        info["sha256"],
+    ]
+    signer_sha256 = extract_signer_sha256(info)
+    if signer_sha256:
+        args.extend(["--expected-signer", signer_sha256])
+    for permission in permissions:
+        args.extend(["--approve-permission", permission])
+    args.extend(["--", str(apk)])
+    return args
+
+
+def main() -> int:
+    try:
+        mode, apk = parse_cli_args(sys.argv)
+    except ValueError as error:
+        return fail(str(error), 2)
+    try:
+        apk = validate_existing_apk_file(apk)
+    except RuntimeError as error:
+        return fail(str(error), 2)
+    if not shutil.which("mai-package-service"):
+        return fail("MAI package service executable is not installed.")
+    tty_mode = use_tty_fallback()
+    if not tty_mode and not shutil.which("zenity"):
+        return fail("The APK review dialog (zenity) is unavailable; operation was not started.")
+
+    try:
+        info, permissions = inspect(apk)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        return fail(f"APK inspection failed. Nothing was modified.\n\n{error}")
+
+    text, verified = build_review_text(info, permissions, mode)
+    signature, _ = signature_text(info.get("signature"))
+    if not verified:
+        blocked_text = (
+            f"{text}\n\nOperation is blocked by MAI's verified-signature policy.\n{signature}"
+        )
+        if tty_mode:
+            print(blocked_text, file=sys.stderr)
+        else:
+            subprocess.run(
+                [
+                    "zenity",
+                    "--info",
+                    "--no-markup",
+                    "--width=760",
+                    "--title=APK operation blocked",
+                    f"--text={blocked_text}",
+                ],
+                check=False,
+            )
+        print("MAI will not process this APK because its signature is not verified.", file=sys.stderr)
+        return 1
+
+    ok_label = "Update" if mode == "update" else "Install"
+    prompt = "Continue with update?" if mode == "update" else "Continue with installation?"
+    if tty_mode:
+        print(text)
+        print()
+        try:
+            answer = input(f"{prompt} [y/N]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return 130
+        if answer not in ("y", "yes"):
+            return 130
+    else:
+        approval = subprocess.run(
+            [
+                "zenity",
+                "--question",
+                "--no-markup",
+                "--width=760",
+                "--title=Review Android APK permissions",
+                f"--ok-label={ok_label}",
+                "--cancel-label=Cancel",
+                f"--text={text}\n\n{prompt}",
+            ],
+            check=False,
+        )
+        if approval.returncode != 0:
+            return 130
+
+    args = build_service_args(mode, apk, info, permissions)
+    try:
+        start_service()
+        response = request(*args, timeout=300)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        return fail(f"MAI {mode} request failed. Check the service journal.\n\n{error}")
+    print(json.dumps(response, indent=2, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

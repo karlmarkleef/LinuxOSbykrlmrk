@@ -41,7 +41,7 @@ pnet = { version = "0.33", features = ["pnet_datalink", "ipnetwork", "std"] }
 
 # Compression / Images
 squashfs = "0.1"
-zstd = "0.13"
+zstd = { workspace = true }
 bzip2 = "0.4"
 
 # Random

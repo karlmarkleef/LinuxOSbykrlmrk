@@ -3,6 +3,7 @@
 //! This crate manages the Android platform running inside Waydroid containers,
 // providing lifecycle management, networking, storage, and system integration.
 
+pub mod binder;
 pub mod container;
 pub mod image;
 pub mod network;
@@ -10,17 +11,16 @@ pub mod properties;
 pub mod storage;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
+use tokio::sync::RwLock;
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 /// Result type for Android platform operations
@@ -129,8 +129,9 @@ impl Default for AndroidPlatformConfig {
 }
 
 /// Android architecture
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Architecture {
+    #[default]
     X86_64,
     Arm64,
     ArmV7,
@@ -138,16 +139,11 @@ pub enum Architecture {
     Universal,
 }
 
-impl Default for Architecture {
-    fn default() -> Self {
-        Architecture::X86_64
-    }
-}
-
 /// GPU acceleration mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GpuMode {
     None,
+    #[default]
     Virgl,
     VirglRenderer,
     VirtioGpu,
@@ -155,43 +151,27 @@ pub enum GpuMode {
     HostPassthrough,
 }
 
-impl Default for GpuMode {
-    fn default() -> Self {
-        GpuMode::Virgl
-    }
-}
-
 /// Network mode
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum NetworkMode {
     None,
     User,
+    #[default]
     Bridge,
     Macvlan,
     Ipvlan,
     Host,
 }
 
-impl Default for NetworkMode {
-    fn default() -> Self {
-        NetworkMode::Bridge
-    }
-}
-
 /// Storage driver
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StorageDriver {
+    #[default]
     Overlayfs,
     Btrfs,
     Zfs,
     Lvm,
     Loop,
-}
-
-impl Default for StorageDriver {
-    fn default() -> Self {
-        StorageDriver::Overlayfs
-    }
 }
 
 /// Bind mount configuration
@@ -215,8 +195,9 @@ impl Default for BindMount {
 }
 
 /// Android container state
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ContainerState {
+    #[default]
     Created,
     Starting,
     Running,
@@ -225,12 +206,6 @@ pub enum ContainerState {
     Stopped,
     Failed,
     Destroyed,
-}
-
-impl Default for ContainerState {
-    fn default() -> Self {
-        ContainerState::Created
-    }
 }
 
 /// Container status information
@@ -298,17 +273,12 @@ impl Default for PortMapping {
 }
 
 /// Network protocol
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Protocol {
+    #[default]
     Tcp,
     Udp,
     Sctp,
-}
-
-impl Default for Protocol {
-    fn default() -> Self {
-        Protocol::Tcp
-    }
 }
 
 /// Container configuration
@@ -512,12 +482,12 @@ impl AndroidContainerManager {
 
         // Cleanup storage
         self.storage_manager
-            .delete_container_storage(&container_id)
+            .delete_container_storage(container_id)
             .await?;
 
         // Cleanup network
         self.network_manager
-            .cleanup_container_network(&container_id)
+            .cleanup_container_network(container_id)
             .await?;
 
         info!("Destroyed Android container: {}", container_id);
@@ -840,7 +810,7 @@ impl AndroidContainerManager {
         container_id: &str,
     ) -> Result<(f32, u64, u64, u64, u64, u64), AndroidPlatformError> {
         // Get stats from cgroup
-        let output = tokio::process::Command::new("lxc-attach")
+        let _output = tokio::process::Command::new("lxc-attach")
             .args(["-n", container_id, "--", "cat", "/sys/fs/cgroup/cpu.stat"])
             .output()
             .await
@@ -876,10 +846,10 @@ impl AndroidContainerManager {
         for line in output_str.lines() {
             if line.contains("inet ") {
                 let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Some(ip) = parts[1].split('/').next() {
-                        ips.push(ip.to_string());
-                    }
+                if parts.len() >= 2
+                    && let Some(ip) = parts[1].split('/').next()
+                {
+                    ips.push(ip.to_string());
                 }
             }
         }
@@ -998,14 +968,14 @@ impl NetworkManager {
         }
 
         // Set IP
-        let output = tokio::process::Command::new("ip")
+        let _output = tokio::process::Command::new("ip")
             .args(["addr", "add", subnet, "dev", name])
             .output()
             .await
             .map_err(|e| AndroidPlatformError::NetworkError(e.to_string()))?;
 
         // Bring up
-        let output = tokio::process::Command::new("ip")
+        let _output = tokio::process::Command::new("ip")
             .args(["link", "set", name, "up"])
             .output()
             .await
@@ -1091,7 +1061,7 @@ impl NetworkManager {
 
     async fn setup_container_network(
         &self,
-        container_id: &str,
+        _container_id: &str,
     ) -> Result<(), AndroidPlatformError> {
         // Network setup is done in create_container_network
         Ok(())
@@ -1181,8 +1151,8 @@ impl StorageManager {
 
     async fn create_overlayfs(
         &self,
-        path: &PathBuf,
-        size_gb: u64,
+        path: &Path,
+        _size_gb: u64,
     ) -> Result<(), AndroidPlatformError> {
         // Create overlayfs structure
         let upper = path.join("upper");
@@ -1198,7 +1168,7 @@ impl StorageManager {
 
     async fn create_btrfs_volume(
         &self,
-        path: &PathBuf,
+        path: &Path,
         size_gb: u64,
     ) -> Result<(), AndroidPlatformError> {
         // Create BTRFS subvolume
@@ -1218,7 +1188,7 @@ impl StorageManager {
 
     async fn create_zfs_volume(
         &self,
-        path: &PathBuf,
+        path: &Path,
         size_gb: u64,
     ) -> Result<(), AndroidPlatformError> {
         // Create ZFS dataset
@@ -1240,7 +1210,7 @@ impl StorageManager {
 
     async fn mount_container_storage(
         &self,
-        container_id: &str,
+        _container_id: &str,
     ) -> Result<(), AndroidPlatformError> {
         // Mount storage for container
         Ok(())
@@ -1248,7 +1218,7 @@ impl StorageManager {
 
     async fn unmount_container_storage(
         &self,
-        container_id: &str,
+        _container_id: &str,
     ) -> Result<(), AndroidPlatformError> {
         // Unmount storage
         Ok(())
@@ -1306,14 +1276,14 @@ impl ImageManager {
         Ok(())
     }
 
-    async fn pull_image(&self, name: &str, tag: &str) -> Result<ImageInfo, AndroidPlatformError> {
+    async fn pull_image(&self, name: &str, _tag: &str) -> Result<ImageInfo, AndroidPlatformError> {
         // Pull image from registry
         Ok(ImageInfo::default())
     }
 
     async fn build_image(
         &self,
-        dockerfile: &PathBuf,
+        dockerfile: &Path,
         tag: String,
     ) -> Result<ImageInfo, AndroidPlatformError> {
         // Build image from Dockerfile

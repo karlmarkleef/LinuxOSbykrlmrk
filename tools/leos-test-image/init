@@ -1,0 +1,113 @@
+#!/bin/sh
+# LEOS M4.18.9E validation initramfs /init
+#
+# Runs as PID 1 inside the disposable VM. Every check prints a marker so the
+# VMware serial log is usable as evidence. A failing check stops immediately
+# with M4189E_RESULT=FAIL:<step>; success ends with M4189E_RESULT=PASS.
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+log()  { echo "M4189E: $*"; }
+ok()   { echo "M4189E_STEP_OK=$*"; }
+fail() { echo "M4189E_RESULT=FAIL:$*"; sync; sleep 1; poweroff -f; }
+
+mount -t proc proc /proc || fail mount_proc
+mount -t sysfs sysfs /sys || fail mount_sysfs
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+[ -c /dev/console ] || mknod /dev/console c 5 1
+exec >/dev/console 2>&1
+
+mkdir -p /tmp /run /mnt/squash /mnt/erofs /ovl/lower /ovl/upper \
+         /ovl/work /ovl/merged /dev/binderfs /sys/fs/cgroup
+mount -t tmpfs tmpfs /tmp || fail mount_tmp
+mount -t tmpfs tmpfs /run || fail mount_run
+
+hostname m4189e
+log "boot_start"
+log "kernel=$(uname -r)"
+log "version=$(cat /proc/version)"
+log "cmdline=$(cat /proc/cmdline)"
+echo "M4189E_STEP_OK=kernel_identity"
+
+# --- filesystems ---------------------------------------------------------
+mount -t squashfs -o ro /test/squashfs-xz.sfs /mnt/squash || fail squashfs_mount
+grep -q M4189E_SQUASHFS /mnt/squash/payload.txt || fail squashfs_read
+umount /mnt/squash
+echo "M4189E_STEP_OK=squashfs_xz"
+
+mount -t erofs -o ro /test/erofs-lzma.erofs /mnt/erofs || fail erofs_mount
+grep -q M4189E_EROFS /mnt/erofs/payload.txt || fail erofs_read
+umount /mnt/erofs
+echo "M4189E_STEP_OK=erofs_lzma"
+
+echo lower > /ovl/lower/a.txt
+mount -t overlay overlay \
+    -o lowerdir=/ovl/lower,upperdir=/ovl/upper,workdir=/ovl/work \
+    /ovl/merged || fail overlay_mount
+grep -q lower /ovl/merged/a.txt || fail overlay_read
+echo upper > /ovl/merged/b.txt || fail overlay_write
+[ -f /ovl/upper/b.txt ] || fail overlay_upper
+echo "M4189E_STEP_OK=overlayfs"
+
+# --- namespaces / cgroups ------------------------------------------------
+unshare -U -r sh -c 'test "$(id -u)" = 0' || fail user_namespace
+echo "M4189E_STEP_OK=user_namespace"
+
+unshare -m sh -c 'mount -t tmpfs tmpfs /mnt && echo mntns' || fail mount_namespace
+echo "M4189E_STEP_OK=mount_namespace"
+
+mount -t cgroup2 none /sys/fs/cgroup || fail cgroup2_mount
+log "cgroup_controllers=$(cat /sys/fs/cgroup/cgroup.controllers)"
+grep -q memory /sys/fs/cgroup/cgroup.controllers || fail memcg_controller
+echo "M4189E_STEP_OK=cgroup2_memcg"
+
+log "seccomp=$(grep '^Seccomp:' /proc/self/status)"
+
+# --- VMware drivers ------------------------------------------------------
+echo "M4189E_DMESG_BEGIN"
+dmesg | grep -iE 'vmwgfx|vmxnet3|pvscsi|vmmouse|binder|erofs|squashfs' || true
+echo "M4189E_DMESG_END"
+
+dmesg | grep -qi vmwgfx || fail vmwgfx_probe
+[ -e /dev/dri/card0 ] || fail vmwgfx_card0
+echo "M4189E_STEP_OK=vmwgfx"
+log "fb0=$(ls /dev/fb0 2>/dev/null || echo absent)"
+
+dmesg | grep -qi vmxnet3 || fail vmxnet3_probe
+for n in /sys/class/net/*; do
+    [ "$(basename "$n")" = lo ] && continue
+    log "netdev=$(basename "$n")"
+done
+echo "M4189E_STEP_OK=vmxnet3"
+
+dmesg | grep -qi pvscsi || fail pvscsi_probe
+log "blockdevs=$(ls /sys/block | tr '\n' ' ')"
+echo "M4189E_STEP_OK=pvscsi"
+
+if dmesg | grep -qi vmmouse; then
+    echo "M4189E_STEP_OK=vmmouse"
+else
+    log "vmmouse_probe=absent"
+fi
+
+# --- Binder --------------------------------------------------------------
+mount -t binder binder /dev/binderfs || fail binderfs_mount
+log "binder_devices=$(ls /dev/binderfs | tr '\n' ' ')"
+[ -e /dev/binderfs/binder ] || fail binder_device_missing
+[ -e /dev/binderfs/binder-control ] || fail binder_control_missing
+echo "M4189E_STEP_OK=binderfs_mount"
+
+/usr/bin/leos-binder-smoke self \
+    /dev/binderfs/binder /dev/binderfs/binder-control || fail binder_smoke
+echo "M4189E_STEP_OK=binder_ipc"
+
+unshare -i sh -c 'mkdir -p /tmp/bfs2 && mount -t binder binder /tmp/bfs2 && ls /tmp/bfs2 | grep -q binder-control' \
+    || fail binder_namespace
+echo "M4189E_STEP_OK=binder_namespace"
+
+log "boot_end"
+echo "M4189E_RESULT=PASS"
+sync
+sleep 2
+poweroff -f

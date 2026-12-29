@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""Debounced Hyprland -> Waydroid live viewport & per-Task resize coordinator.
+
+Strictly separates:
+  1. Per-app window resizing (`waydroid.<package>`) -> `task_resize` (per-Task bounds;
+     NEVER invokes global `wm_size_set` so resizing App A never resizes App B).
+  2. Single-window full-UI resizing (`Waydroid` when multi_windows is disabled) ->
+     global `wm_size_set`.
+
+Never restarts the Waydroid container, session, or Android Framework.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+
+DEFAULT_BROKER_SOCKET = "/run/mark-waydroid-broker/broker.sock"
+DEFAULT_DEBOUNCE_MS = 150
+POLL_INTERVAL_SEC = 0.25
+DEFAULT_STARTUP_WAIT_SECS = 3.0
+MIN_DIM = 320
+MAX_WIDTH = 7680
+MAX_HEIGHT = 4320
+WAYDROID_CLASS_RE = re.compile(r"^(Waydroid|waydroid\..*)$")
+
+
+def normalize_viewport(width: int, height: int, *, minimized: bool = False) -> tuple[int, int] | None:
+    """Validate and even-align host window dimensions; return None for minimized/invalid states."""
+    if minimized or width <= 0 or height <= 0:
+        return None
+    clamped_w = max(MIN_DIM, min(MAX_WIDTH, int(width))) & ~1
+    clamped_h = max(MIN_DIM, min(MAX_HEIGHT, int(height))) & ~1
+    if clamped_w < MIN_DIM or clamped_h < MIN_DIM:
+        return None
+    return clamped_w, clamped_h
+
+
+def normalize_window_address(address: str | None) -> str | None:
+    """Normalize Hyprland window address (strip optional 0x prefix, lowercase)."""
+    if not isinstance(address, str):
+        return None
+    cleaned = address.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    return cleaned or None
+
+
+def send_broker_request(
+    req: dict[str, Any],
+    *,
+    broker_socket: str = DEFAULT_BROKER_SOCKET,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Send a single allowlisted JSON request to mark-waydroid-brokerd."""
+    payload = json.dumps(req) + "\n"
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        addr = "\0" + broker_socket[1:] if broker_socket.startswith("@") else broker_socket
+        sock.connect(addr)
+        sock.sendall(payload.encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+            if b"\n" in data:
+                break
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        return json.loads(raw) if raw else {"ok": False, "error": "empty broker response"}
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        sock.close()
+
+
+def send_broker_wm_size(
+    width: int,
+    height: int,
+    *,
+    broker_socket: str = DEFAULT_BROKER_SOCKET,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Send a global display `wm_size_set` request (single-window full-UI mode only)."""
+    return send_broker_request(
+        {"op": "wm_size_set", "width": width, "height": height},
+        broker_socket=broker_socket,
+        timeout=timeout,
+    )
+
+
+def send_broker_task_resize(
+    task_id: int,
+    left: int,
+    top: int,
+    width: int,
+    height: int,
+    *,
+    broker_socket: str = DEFAULT_BROKER_SOCKET,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Send a per-Task `task_resize` request (multi-window mode; never affects other apps)."""
+    clamped_left = max(0, int(left))
+    clamped_top = max(0, int(top))
+    return send_broker_request(
+        {
+            "op": "task_resize",
+            "task_id": task_id,
+            "left": clamped_left,
+            "top": clamped_top,
+            "right": clamped_left + int(width),
+            "bottom": clamped_top + int(height),
+        },
+        broker_socket=broker_socket,
+        timeout=timeout,
+    )
+
+
+def query_hyprland_monitors() -> dict[int, tuple[int, int]]:
+    """Query Hyprland monitor origins `{monitor_id: (x, y)}` via `hyprctl monitors -j`."""
+    try:
+        cp = subprocess.run(
+            ["hyprctl", "monitors", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if cp.returncode != 0 or not cp.stdout.strip():
+            return {}
+        monitors = json.loads(cp.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return {}
+
+    origins: dict[int, tuple[int, int]] = {}
+    if isinstance(monitors, list):
+        for mon in monitors:
+            if not isinstance(mon, dict):
+                continue
+            mid = mon.get("id")
+            if isinstance(mid, int) and not isinstance(mid, bool):
+                try:
+                    origins[mid] = (int(mon.get("x") or 0), int(mon.get("y") or 0))
+                except (TypeError, ValueError):
+                    pass
+    return origins
+
+
+def compute_monitor_relative_origin(
+    at: Any,
+    monitor_id: Any,
+    monitor_origins: dict[int, tuple[int, int]] | None = None,
+) -> tuple[int, int]:
+    """Compute monitor-relative `(left, top)` clamped `>= 0`."""
+    if isinstance(at, (list, tuple)) and len(at) == 2:
+        try:
+            raw_x = int(at[0])
+            raw_y = int(at[1])
+        except (TypeError, ValueError):
+            raw_x, raw_y = 0, 0
+    else:
+        raw_x, raw_y = 0, 0
+
+    mon_x, mon_y = (0, 0)
+    if (
+        monitor_origins
+        and isinstance(monitor_id, int)
+        and not isinstance(monitor_id, bool)
+        and monitor_id in monitor_origins
+    ):
+        mon_x, mon_y = monitor_origins[monitor_id]
+    return max(0, raw_x - mon_x), max(0, raw_y - mon_y)
+
+
+def query_hyprland_waydroid_windows() -> list[dict[str, Any]]:
+    """Query all mapped Waydroid windows via `hyprctl clients -j` with monitor-relative origins."""
+    try:
+        cp = subprocess.run(
+            ["hyprctl", "clients", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if cp.returncode != 0 or not cp.stdout.strip():
+            return []
+        clients = json.loads(cp.stdout)
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        return []
+
+    if not isinstance(clients, list):
+        return []
+
+    matched_clients = [
+        client
+        for client in clients
+        if isinstance(client, dict) and WAYDROID_CLASS_RE.match(str(client.get("class") or ""))
+    ]
+    if not matched_clients:
+        return []
+
+    monitor_origins = query_hyprland_monitors()
+    windows: list[dict[str, Any]] = []
+    for client in matched_clients:
+        cls = str(client.get("class") or "")
+        size = client.get("size")
+        if not isinstance(size, list) or len(size) != 2:
+            continue
+        hidden = bool(client.get("hidden", False)) or not bool(client.get("mapped", True))
+        pkg = cls[len("waydroid.") :] if cls.startswith("waydroid.") else None
+        addr = normalize_window_address(client.get("address"))
+        left, top = compute_monitor_relative_origin(
+            client.get("at"),
+            client.get("monitor"),
+            monitor_origins,
+        )
+        windows.append(
+            {
+                "address": addr,
+                "window_key": addr or cls,
+                "window_class": cls,
+                "package": pkg,
+                "left": left,
+                "top": top,
+                "width": int(size[0]),
+                "height": int(size[1]),
+                "minimized": hidden,
+            }
+        )
+    return windows
+
+
+class ResizeCoalescer:
+    """Coalesces rapid host window geometry `(left, top, width, height)` updates and
+    deduplicates redundant updates without committing `last_applied` before confirmation.
+    """
+
+    def __init__(self, debounce_ms: int = DEFAULT_DEBOUNCE_MS) -> None:
+        self.debounce_sec = max(0, debounce_ms) / 1000.0
+        self.last_applied: tuple[int, int, int, int] | None = None
+        self.pending: tuple[int, int, int, int] | None = None
+        self.pending_since: float = 0.0
+
+    def submit(
+        self,
+        width: int,
+        height: int,
+        *,
+        left: int = 0,
+        top: int = 0,
+        minimized: bool = False,
+        now: float | None = None,
+    ) -> None:
+        norm = normalize_viewport(width, height, minimized=minimized)
+        if norm is None:
+            return
+        geom = (max(0, int(left)), max(0, int(top)), norm[0], norm[1])
+        if geom == self.last_applied:
+            self.pending = None
+            return
+        if geom == self.pending:
+            return
+        self.pending = geom
+        self.pending_since = time.monotonic() if now is None else now
+
+    def peek_ready(self, *, now: float | None = None) -> tuple[int, int, int, int] | None:
+        """Return ready `(left, top, width, height)` without committing `last_applied`."""
+        if self.pending is None:
+            return None
+        ts = time.monotonic() if now is None else now
+        if (ts - self.pending_since) < self.debounce_sec:
+            return None
+        if self.pending == self.last_applied:
+            self.pending = None
+            return None
+        return self.pending
+
+    def mark_applied(self, target: tuple[int, int, int, int]) -> None:
+        """Commit `target` as applied after a confirmed broker update."""
+        self.last_applied = target
+        if self.pending == target:
+            self.pending = None
+
+    def commit_applied(self, target: tuple[int, int, int, int]) -> None:
+        """Alias for `mark_applied`."""
+        self.mark_applied(target)
+
+    def defer_retry(self, *, now: float | None = None) -> None:
+        """Debounce retries after a transient broker failure without dropping `pending`."""
+        if self.pending is not None:
+            self.pending_since = time.monotonic() if now is None else now
+
+    def pop_ready(self, *, now: float | None = None) -> tuple[int, int, int, int] | None:
+        """Return ready `(left, top, width, height)` and immediately commit `last_applied`."""
+        target = self.peek_ready(now=now)
+        if target is None:
+            return None
+        self.mark_applied(target)
+        return target
+
+
+class MultiWindowResizeCoalescer:
+    """Tracks independent ResizeCoalescer instances keyed by Hyprland window address
+    (falling back to `window_key`).
+
+    Ensures rapid resizing of App A never modifies App B or triggers global `wm_size_set`.
+    """
+
+    def __init__(self, debounce_ms: int = DEFAULT_DEBOUNCE_MS) -> None:
+        self.debounce_ms = debounce_ms
+        self._coalescers: dict[str, ResizeCoalescer] = {}
+        self._meta: dict[str, dict[str, Any]] = {}
+
+    def _resolve_key(self, window_key: str, address: str | None = None) -> str:
+        norm_addr = normalize_window_address(address)
+        return norm_addr if norm_addr else window_key
+
+    def has_tracked_windows(self) -> bool:
+        return bool(self._coalescers)
+
+    def tracked_keys(self) -> list[str]:
+        return list(self._coalescers.keys())
+
+    def submit_window(
+        self,
+        window_key: str,
+        width: int,
+        height: int,
+        *,
+        left: int = 0,
+        top: int = 0,
+        package: str | None = None,
+        address: str | None = None,
+        minimized: bool = False,
+        now: float | None = None,
+    ) -> str:
+        key = self._resolve_key(window_key, address=address)
+        if key not in self._coalescers:
+            self._coalescers[key] = ResizeCoalescer(debounce_ms=self.debounce_ms)
+        self._meta[key] = {
+            "window_key": key,
+            "address": normalize_window_address(address),
+            "package": package,
+        }
+        self._coalescers[key].submit(
+            width,
+            height,
+            left=left,
+            top=top,
+            minimized=minimized,
+            now=now,
+        )
+        return key
+
+    def remove_window(self, window_key: str) -> bool:
+        """Remove coalescer and metadata for a closed window (matches raw or 0x-prefixed address)."""
+        if window_key in self._coalescers:
+            self._coalescers.pop(window_key, None)
+            self._meta.pop(window_key, None)
+            return True
+        norm = normalize_window_address(window_key)
+        if norm and norm in self._coalescers:
+            self._coalescers.pop(norm, None)
+            self._meta.pop(norm, None)
+            return True
+        if norm:
+            for existing in list(self._coalescers.keys()):
+                if normalize_window_address(existing) == norm:
+                    self._coalescers.pop(existing, None)
+                    self._meta.pop(existing, None)
+                    return True
+        return False
+
+    def peek_ready_all(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        ready_items: list[dict[str, Any]] = []
+        for key, coalescer in list(self._coalescers.items()):
+            res = coalescer.peek_ready(now=now)
+            if res is not None:
+                meta = self._meta.get(key, {})
+                ready_items.append(
+                    {
+                        "window_key": key,
+                        "address": meta.get("address"),
+                        "package": meta.get("package"),
+                        "left": res[0],
+                        "top": res[1],
+                        "width": res[2],
+                        "height": res[3],
+                        "target": res,
+                    }
+                )
+        return ready_items
+
+    def mark_applied(self, window_key: str, target: tuple[int, int, int, int]) -> None:
+        coalescer = self._coalescers.get(window_key)
+        if coalescer is None:
+            norm = normalize_window_address(window_key)
+            if norm:
+                coalescer = self._coalescers.get(norm)
+        if coalescer is not None:
+            coalescer.mark_applied(target)
+
+    def commit_applied(self, window_key: str, target: tuple[int, int, int, int]) -> None:
+        self.mark_applied(window_key, target)
+
+    def defer_retry(self, window_key: str, *, now: float | None = None) -> None:
+        coalescer = self._coalescers.get(window_key)
+        if coalescer is None:
+            norm = normalize_window_address(window_key)
+            if norm:
+                coalescer = self._coalescers.get(norm)
+        if coalescer is not None:
+            coalescer.defer_retry(now=now)
+
+    def pop_ready_all(self, *, now: float | None = None) -> list[dict[str, Any]]:
+        ready_items = self.peek_ready_all(now=now)
+        for item in ready_items:
+            self.mark_applied(item["window_key"], item["target"])
+        return ready_items
+
+
+def _ingest_waydroid_windows(
+    mw_coalescer: MultiWindowResizeCoalescer,
+    *,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    windows = query_hyprland_waydroid_windows()
+    for win in windows:
+        mw_coalescer.submit_window(
+            win["window_key"],
+            win["width"],
+            win["height"],
+            left=win["left"],
+            top=win["top"],
+            package=win["package"],
+            address=win.get("address"),
+            minimized=win["minimized"],
+            now=now,
+        )
+    return windows
+
+
+def apply_ready_updates(
+    mw_coalescer: MultiWindowResizeCoalescer,
+    *,
+    broker_socket: str = DEFAULT_BROKER_SOCKET,
+    dry_run: bool = False,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Dispatch ready geometry updates to the broker, committing `last_applied` ONLY on success."""
+    ready_items = mw_coalescer.peek_ready_all(now=now)
+    if not ready_items:
+        return []
+
+    results: list[dict[str, Any]] = []
+    cached_tasks: list[dict[str, Any]] | None = None
+    for item in ready_items:
+        key = item["window_key"]
+        target = item["target"]
+        pkg = item["package"]
+        if pkg:
+            # Multi-window per-app resize -> route to per-Task resize ONLY.
+            if dry_run:
+                payload = {
+                    "dry_run": True,
+                    "op": "task_resize",
+                    "window_key": key,
+                    "address": item.get("address"),
+                    "package": pkg,
+                    "left": item["left"],
+                    "top": item["top"],
+                    "width": item["width"],
+                    "height": item["height"],
+                }
+                print(json.dumps(payload), flush=True)
+                mw_coalescer.mark_applied(key, target)
+                results.append({"ok": True, **payload})
+                continue
+
+            if cached_tasks is None:
+                tlist = send_broker_request({"op": "task_list"}, broker_socket=broker_socket)
+                if tlist.get("ok") and isinstance(tlist.get("tasks"), list):
+                    cached_tasks = tlist["tasks"]
+                else:
+                    cached_tasks = []
+
+            matched_task = next(
+                (
+                    task
+                    for task in cached_tasks
+                    if task.get("package") == pkg and isinstance(task.get("task_id"), int)
+                ),
+                None,
+            )
+            if matched_task is None:
+                # Task not yet registered in Android (openwindow>> race) or broker error -> retry.
+                mw_coalescer.defer_retry(key, now=now)
+                results.append({"ok": False, "window_key": key, "error": "task_not_found_retry"})
+                continue
+
+            res = send_broker_task_resize(
+                matched_task["task_id"],
+                item["left"],
+                item["top"],
+                item["width"],
+                item["height"],
+                broker_socket=broker_socket,
+            )
+            if res.get("ok"):
+                mw_coalescer.mark_applied(key, target)
+            else:
+                mw_coalescer.defer_retry(key, now=now)
+            results.append(res)
+        else:
+            # Single-window full-UI mode -> global display resize.
+            if dry_run:
+                payload = {
+                    "dry_run": True,
+                    "op": "wm_size_set",
+                    "width": item["width"],
+                    "height": item["height"],
+                }
+                print(json.dumps(payload), flush=True)
+                mw_coalescer.mark_applied(key, target)
+                results.append({"ok": True, **payload})
+                continue
+
+            res = send_broker_wm_size(item["width"], item["height"], broker_socket=broker_socket)
+            if res.get("ok"):
+                mw_coalescer.mark_applied(key, target)
+            else:
+                mw_coalescer.defer_retry(key, now=now)
+            results.append(res)
+    return results
+
+
+def _connect_hyprland_socket2(
+    sock_path: str,
+    *,
+    max_wait_sec: float = DEFAULT_STARTUP_WAIT_SECS,
+    retry_interval_sec: float = 0.1,
+) -> socket.socket | None:
+    """Wait briefly for Hyprland `.socket2.sock` at compositor startup with bounded retries."""
+    deadline = time.monotonic() + max(0.0, max_wait_sec)
+    while True:
+        if os.path.exists(sock_path):
+            ipc = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            ipc.settimeout(0.05)
+            try:
+                ipc.connect(sock_path)
+                return ipc
+            except OSError:
+                ipc.close()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(retry_interval_sec, remaining))
+
+
+def run_daemon(broker_socket: str, debounce_ms: int, dry_run: bool) -> int:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip()
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not sig or not runtime_dir:
+        return 0
+    sock_path = os.path.join(runtime_dir, "hypr", sig, ".socket2.sock")
+    ipc = _connect_hyprland_socket2(sock_path)
+    if ipc is None:
+        return 0
+
+    mw_coalescer = MultiWindowResizeCoalescer(debounce_ms=debounce_ms)
+    last_poll = time.monotonic()
+    _ingest_waydroid_windows(mw_coalescer, now=last_poll)
+
+    buf = ""
+    try:
+        while True:
+            try:
+                chunk = ipc.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    if line.startswith("closewindow>>"):
+                        closed_addr = line[len("closewindow>>") :].strip()
+                        if closed_addr:
+                            mw_coalescer.remove_window(closed_addr)
+                    elif line.startswith(
+                        (
+                            "fullscreen>>",
+                            "changefloatingmode>>",
+                            "openwindow>>",
+                            "activewindow>>",
+                            "windowtitle>>",
+                            "movewindow>>",
+                            "movewindowv2>>",
+                        )
+                    ):
+                        now = time.monotonic()
+                        last_poll = now
+                        _ingest_waydroid_windows(mw_coalescer, now=now)
+            except socket.timeout:
+                pass
+
+            now = time.monotonic()
+            if mw_coalescer.has_tracked_windows() and (now - last_poll) >= POLL_INTERVAL_SEC:
+                last_poll = now
+                _ingest_waydroid_windows(mw_coalescer, now=now)
+
+            apply_ready_updates(
+                mw_coalescer,
+                broker_socket=broker_socket,
+                dry_run=dry_run,
+                now=now,
+            )
+    finally:
+        ipc.close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Debounced Hyprland Waydroid window resize coordinator")
+    parser.add_argument("--broker-socket", default=DEFAULT_BROKER_SOCKET)
+    parser.add_argument("--debounce-ms", type=int, default=DEFAULT_DEBOUNCE_MS)
+    parser.add_argument("--once-size", default=None, help="Apply a single WxH display resize and exit")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+
+    if args.once_size:
+        m = re.fullmatch(r"(\d+)x(\d+)", args.once_size.strip())
+        if not m:
+            print("Invalid --once-size format (expected WxH)", file=sys.stderr)
+            return 2
+        norm = normalize_viewport(int(m.group(1)), int(m.group(2)))
+        if norm is None:
+            print("Viewport dimensions out of safe bounds", file=sys.stderr)
+            return 2
+        if args.dry_run:
+            print(json.dumps({"ok": True, "dry_run": True, "width": norm[0], "height": norm[1]}))
+            return 0
+        res = send_broker_wm_size(norm[0], norm[1], broker_socket=args.broker_socket)
+        print(json.dumps(res))
+        return 0 if res.get("ok") else 1
+
+    return run_daemon(args.broker_socket, args.debounce_ms, args.dry_run)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

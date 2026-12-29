@@ -1,0 +1,4295 @@
+#!/usr/bin/env python3
+"""Safe, audited Multi-Backend ARM Native Bridge manager for Mark Linux / MAI.
+
+Supports three mutually-exclusive ARM translation backends on x86_64 Waydroid:
+  1. ``libndk`` (Google ``libndk_translation.so``) — ARM32 + ARM64 (proprietary).
+  2. ``libhoudini`` (Intel ``libhoudini.so``) — ARM32 + ARM64 (proprietary).
+  3. ``teto`` (Berberis/Teto 16.0.0 adapted for Android 13 via ``libberberis_arm64.so``)
+     — ARM64-only (``arm64-v8a``), Apache-2.0 FOSS.
+     Note on Digitalis: ``DigitalisX64/digitalis_prebuilts`` targets Android 16/17
+     native-bridge APIs rather than Android 13; on Android 13 (LineageOS 20),
+     ``YuryenUcahh/teto-waydroid-a13`` provides the ``nbpoke`` RegisterNatives
+     shim, ``libvk2.so`` Vulkan 1.4 stubs, and A13-patched ``linker64``.
+
+Security & reliability invariants:
+  - Never bundles or redistributes proprietary Google/Intel binaries in the ISO.
+  - Verifies archive digests (SHA-256 and pinned upstream MD5) BEFORE extraction
+    or any privileged overlay/config writes; only downloads from pinned HTTPS URLs.
+  - Never allows competing bridges simultaneously; backs up existing state and
+    cleanly removes competing overlays/props before applying the selected backend.
+  - Protects against ZIP-slip, absolute/backslash/escaping symlinks, and null bytes
+    while permitting safe internal relative symlinks inside the verified payload.
+  - Uses repo/user staging (never hardcoded ``/tmp/libndkunpack``) and copyfile
+    without xattr leakage; applies clean permissions (0755 bins/dirs/resetprop*,
+    0644 libs/configs/rc; 0:2000 on ``bin/`` and 0:0 elsewhere when root).
+  - Fixes upstream ``resetprop.rc`` (``/system/bin/resetprop.sh`` ->
+    ``/system/etc/resetprop.sh``) and ``houdini.rc`` (``/vendor/etc/binfmt_misc/``
+    -> ``/system/etc/binfmt_misc/``) atomically on install and repair.
+  - Validates pure-Python ELF headers (class, endianness, type, machine),
+    linker configs (``ld.config.arm*.txt``), and ``binfmt_misc`` entries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import errno
+import hashlib
+import hmac
+import io
+import json
+import os
+import pathlib
+import posixpath
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+BACKENDS = ("libndk", "libhoudini", "teto")
+
+PINNED_UPSTREAM_COMMIT = "9fa3999bca87ea38cb11afcae2e0c77e3f365383"
+PINNED_LIBNDK_MD5 = {
+    "11": "c9572672d1045594448068079b34c350",
+    "13": "0b2207c490fcb400aa5c87fcf0d52d38",
+}
+
+DIGITALIS_COMPAT_NOTE = (
+    "Digitalis (DigitalisX64/digitalis_prebuilts) targets Android 16/17 native-bridge APIs "
+    "rather than Android 13; on Android 13, use teto (YuryenUcahh/teto-waydroid-a13) "
+    "which adds the nbpoke RegisterNatives shim, libvk2.so Vulkan 1.4 stubs, and patched A13 linker64."
+)
+
+BACKEND_LICENSES = {
+    "libndk": {
+        "kind": "proprietary",
+        "redistributable": False,
+        "summary": (
+            "Proprietary Google libndk_translation + ARM_TO_AMD_DBT_LICENSE.txt "
+            "(AMD64 restriction; not redistributable in public ISO)."
+        ),
+    },
+    "libhoudini": {
+        "kind": "proprietary",
+        "redistributable": False,
+        "summary": "Proprietary Intel libhoudini binaries (not redistributable in public ISO).",
+    },
+    "teto": {
+        "kind": "Apache-2.0",
+        "redistributable": True,
+        "summary": "Apache-2.0 FOSS (YuryenUcahh/teto-waydroid-a13 source + binary payloads).",
+    },
+}
+
+PINNED_ARCHIVES: dict[str, dict[str, list[dict[str, str | None]]]] = {
+    "libndk": {
+        "11": [
+            {
+                "variant": "libndk-11",
+                "url": "https://github.com/supremegamers/vendor_google_proprietary_ndk_translation-prebuilt/archive/9324a8914b649b885dad6f2bfd14a67e5d1520bf.zip",
+                "md5": "c9572672d1045594448068079b34c350",
+                "sha256": None,
+                "notes": "Google ndk_translation prebuilt for Android 11",
+            },
+        ],
+        "13": [
+            {
+                "variant": "libndk-13",
+                "url": "https://github.com/supremegamers/vendor_google_proprietary_ndk_translation-prebuilt/archive/68734c52556d3d7a6db34c603dd9276915c29f2f.zip",
+                "md5": "0b2207c490fcb400aa5c87fcf0d52d38",
+                "sha256": "a142d1586c9eafb5edf62277110f2128bc03066179a6783bcaa33ee322e1cbd0",
+                "notes": "Google ndk_translation 0.2.3 prebuilt for Android 13",
+            },
+        ],
+    },
+    "libhoudini": {
+        "11": [
+            {
+                "variant": "houdini-wsa11",
+                "url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/81f2a51ef539a35aead396ab7fce2adf89f46e88.zip",
+                "md5": "fbff756612b4144797fbc99eadcb6653",
+                "sha256": None,
+                "notes": "Intel libhoudini (WSA 11)",
+            },
+        ],
+        "13": [
+            {
+                "variant": "houdini-hpe14",
+                "url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/2f8f088671182e17e67321e098e8411a3972a628.zip",
+                "md5": "37fe0899f1e4da7f9a724cca1c1ab1ea",
+                "sha256": "2e82cdc88ddc4d418f7fb861aeebb7c49c83a91b97f57da10510b5e1146a4ed5",
+                "notes": "Intel libhoudini HPE-14 Google Play Games on PC UKW1.260829.001 (legacy proprietary reference; Mark Linux enforces Apache-2.0 teto ARM64-only)",
+            },
+            {
+                "variant": "houdini-chromeos-r130",
+                "url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/740353bf4391969902bc80ee2a9258db18481b45.zip",
+                "md5": "d4824c0c00e8fa9611e1db5124ec61f9",
+                "sha256": "a1503c46f4836ebaa7ae9b24752fcd0820d2d395ea181b14f75c9919cbae1413",
+                "notes": "Intel libhoudini ChromeOS R130 volteer/octopus (13.0.1_y.39489.g / 13.0.1_z.39489.g; secondary variant — hits SIGTRAP/SIGSEGV on AMD Ryzen / 2026)",
+            },
+            {
+                "variant": "houdini-hpe-ukw1-250103",
+                "url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/7e21ea3f63bd89e9e8af54e32da41bd8b65c93a1.zip",
+                "md5": "f8cf5db10e5fdb9b77e98e515a9b08c9",
+                "sha256": "2459a1d39ffde2d19ce3d45196f2d92c222f7ba09db2048f26449eb310c3bd84",
+                "notes": "Intel libhoudini HPE Android 14 kiwi_x86_64 UKW1.250103.001 (14.0.0b_y / 14.0.0b_z; secondary variant — faults at 0xdead0000 on AMD Ryzen)",
+            },
+        ],
+        "14": [
+            {
+                "variant": "houdini-hpe14",
+                "url": "https://github.com/supremegamers/vendor_intel_proprietary_houdini/archive/2f8f088671182e17e67321e098e8411a3972a628.zip",
+                "md5": "37fe0899f1e4da7f9a724cca1c1ab1ea",
+                "sha256": "2e82cdc88ddc4d418f7fb861aeebb7c49c83a91b97f57da10510b5e1146a4ed5",
+                "notes": "Intel libhoudini HPE-14 (Google Play Games on PC UKW1.260829.001)",
+            },
+        ],
+    },
+    "teto": {
+        "13": [
+            {
+                "variant": "teto-a13-v1.0.0",
+                "url": "https://github.com/YuryenUcahh/teto-waydroid-a13/releases/download/v1.0.0/teto-a13-files.zip",
+                "md5": None,
+                "sha256": "8a70cd0129ab9a6fedc3c53088ae031e9e3db0797df41e99990463080b085030",
+                "notes": "Berberis/Teto 16.0.0 adapted for Android 13 (ARM64-only)",
+            },
+        ],
+    },
+}
+
+LIBNDK_SHARED_RELPATHS = (
+    "etc/init/ndk_translation.rc",
+    "etc/binfmt_misc",
+)
+LIBNDK_ARM32_RELPATHS = (
+    "lib/libndk_translation.so",
+    "lib/arm",
+    "bin/arm",
+    "bin/ndk_translation_program_runner_binfmt_misc",
+    "etc/ld.config.arm.txt",
+)
+LIBNDK_ARM64_RELPATHS = (
+    "lib64/libndk_translation.so",
+    "lib64/arm64",
+    "bin/arm64",
+    "bin/ndk_translation_program_runner_binfmt_misc_arm64",
+    "etc/ld.config.arm64.txt",
+)
+LIBNDK_REQUIRED_RELPATHS = (
+    *LIBNDK_SHARED_RELPATHS,
+    *LIBNDK_ARM32_RELPATHS,
+    *LIBNDK_ARM64_RELPATHS,
+)
+
+LIBHOUDINI_SHARED_RELPATHS = (
+    "etc/init/houdini.rc",
+    "etc/binfmt_misc",
+    "bin/houdini",
+    "bin/houdini64",
+)
+LIBHOUDINI_ARM32_RELPATHS = (
+    "lib/libhoudini.so",
+    "lib/arm",
+)
+LIBHOUDINI_ARM64_RELPATHS = (
+    "lib64/libhoudini.so",
+    "lib64/arm64",
+)
+LIBHOUDINI_REQUIRED_RELPATHS = (
+    *LIBHOUDINI_SHARED_RELPATHS,
+    *LIBHOUDINI_ARM32_RELPATHS,
+    *LIBHOUDINI_ARM64_RELPATHS,
+)
+
+TETO_SHARED_RELPATHS: tuple[str, ...] = ()
+TETO_ARM32_RELPATHS: tuple[str, ...] = ()
+TETO_ARM64_RELPATHS = (
+    "lib64/libberberis_arm64.so",
+    "lib64/libberberis_arm64_real.so",
+    "lib64/libberberis_exec_region.so",
+    "lib64/libcxx.so",
+    "lib64/libvk2.so",
+    "lib64/arm64",
+    "bin/arm64/linker64",
+    "bin/arm64/app_process64",
+    "etc/ld.config.arm64.txt",
+)
+TETO_REQUIRED_RELPATHS = TETO_ARM64_RELPATHS
+
+LIBHOUDINI_CONFLICT_RELPATHS = (
+    "lib/libhoudini.so",
+    "lib64/libhoudini.so",
+    "etc/init/houdini.rc",
+    "bin/houdini",
+    "bin/houdini64",
+)
+
+BACKEND_MARKER_RELPATHS: dict[str, tuple[str, ...]] = {
+    "libndk": (
+        "lib/libndk_translation.so",
+        "lib64/libndk_translation.so",
+        "bin/ndk_translation_program_runner_binfmt_misc",
+        "bin/ndk_translation_program_runner_binfmt_misc_arm64",
+        "etc/init/ndk_translation.rc",
+    ),
+    "libhoudini": LIBHOUDINI_CONFLICT_RELPATHS,
+    "teto": (
+        "lib64/libberberis_arm64.so",
+        "lib64/libberberis_arm64_real.so",
+        "lib64/libberberis_exec_region.so",
+        "lib64/libvk2.so",
+        "lib64/libcxx.so",
+    ),
+}
+
+# Exact overlay paths/globs owned by each backend (used for clean removal/backup).
+BACKEND_OWNED_PATHS: dict[str, tuple[str, ...]] = {
+    "libndk": (
+        "lib/libndk_translation.so",
+        "lib/libndk_translation_exec_region.so",
+        "lib/arm",
+        "lib64/libndk_translation.so",
+        "lib64/libndk_translation_exec_region.so",
+        "lib64/arm64",
+        "bin/arm",
+        "bin/arm64",
+        "bin/ndk_translation_program_runner_binfmt_misc",
+        "bin/ndk_translation_program_runner_binfmt_misc_arm64",
+        "etc/init/ndk_translation.rc",
+        "etc/init/resetprop.rc",
+        "etc/resetprop.sh",
+        "etc/binfmt_misc",
+        "etc/ld.config.arm.txt",
+        "etc/ld.config.arm64.txt",
+        "etc/cpuinfo.arm.txt",
+        "etc/cpuinfo.arm64.txt",
+    ),
+    "libhoudini": (
+        "lib/libhoudini.so",
+        "lib/libnb.so",
+        "lib/arm",
+        "lib64/libhoudini.so",
+        "lib64/libnb.so",
+        "lib64/arm64",
+        "bin/houdini",
+        "bin/houdini64",
+        "bin/arm",
+        "bin/arm64",
+        "etc/init/houdini.rc",
+        "etc/binfmt_misc",
+        "etc/cpuinfo.arm.txt",
+        "etc/cpuinfo.arm64.txt",
+    ),
+    "teto": (
+        "lib64/libberberis_arm64.so",
+        "lib64/libberberis_arm64_real.so",
+        "lib64/libberberis_exec_region.so",
+        "lib64/libcxx.so",
+        "lib64/libvk2.so",
+        "lib64/arm64",
+        "bin/arm64",
+        "etc/ld.config.arm64.txt",
+    ),
+}
+
+BACKEND_OWNED_GLOBS: dict[str, tuple[str, ...]] = {
+    "libndk": (
+        "lib/libndk_translation_proxy_*.so",
+        "lib64/libndk_translation_proxy_*.so",
+    ),
+    "libhoudini": (),
+    "teto": ("lib64/libberberis_proxy_*.so",),
+}
+
+SAFE_TRANSLATOR_MODE_KEY = "ndk_translation.mode"
+# 'interpret-only' is the ONLY safe translator mode accepted by BOTH 32-bit
+# lib/libndk_translation.so ('interpret-only', 'translate-only') and 64-bit
+# lib64/libndk_translation.so ('two-gear', 'interpret-only', 'light-translate-or-interpret').
+# Setting 'light-translate-or-interpret' globally triggers SIGABRT on ARM32 processes!
+SAFE_TRANSLATOR_MODE_VALUE = "interpret-only"
+VALID_TRANSLATOR_MODES = (
+    "interpret-only",
+    "translate-only",
+    "two-gear",
+    "light-translate-or-interpret",
+    "heavy-optimize",
+    "default",
+)
+
+LIBNDK_PROPS = {
+    "ro.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.system.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.system.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.system.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.vendor.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.vendor.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.vendor.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.odm.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.odm.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.odm.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.dalvik.vm.native.bridge": "libndk_translation.so",
+    "ro.enable.native.bridge.exec": "1",
+    "ro.enable.native.bridge.exec64": "1",
+    "ro.vendor.enable.native.bridge.exec": "1",
+    "ro.vendor.enable.native.bridge.exec64": "1",
+    "persist.sys.nativebridge": "1",
+    "ro.ndk_translation.version": "0.2.3",
+    "ro.dalvik.vm.isa.arm": "x86",
+    "ro.dalvik.vm.isa.arm64": "x86_64",
+}
+
+LIBHOUDINI_PROPS = {
+    "ro.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.system.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.system.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.system.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.vendor.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.vendor.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.vendor.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.odm.product.cpu.abilist": "x86_64,x86,arm64-v8a,armeabi-v7a,armeabi",
+    "ro.odm.product.cpu.abilist32": "x86,armeabi-v7a,armeabi",
+    "ro.odm.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.dalvik.vm.native.bridge": "libhoudini.so",
+    "ro.enable.native.bridge.exec": "1",
+    "ro.enable.native.bridge.exec64": "1",
+    "ro.vendor.enable.native.bridge.exec": "1",
+    "ro.vendor.enable.native.bridge.exec64": "1",
+    "persist.sys.nativebridge": "1",
+    "ro.dalvik.vm.isa.arm": "x86",
+    "ro.dalvik.vm.isa.arm64": "x86_64",
+}
+
+TETO_PROPS = {
+    "ro.product.cpu.abilist": "x86_64,arm64-v8a,x86",
+    "ro.product.cpu.abilist32": "x86",
+    "ro.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.system.product.cpu.abilist": "x86_64,arm64-v8a,x86",
+    "ro.system.product.cpu.abilist32": "x86",
+    "ro.system.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.vendor.product.cpu.abilist": "x86_64,arm64-v8a,x86",
+    "ro.vendor.product.cpu.abilist32": "x86",
+    "ro.vendor.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.odm.product.cpu.abilist": "x86_64,arm64-v8a,x86",
+    "ro.odm.product.cpu.abilist32": "x86",
+    "ro.odm.product.cpu.abilist64": "x86_64,arm64-v8a",
+    "ro.dalvik.vm.native.bridge": "libberberis_arm64.so",
+    "ro.enable.native.bridge.exec": "0",
+    "ro.enable.native.bridge.exec64": "0",
+    "ro.dalvik.vm.isa.arm64": "x86_64",
+    "ro.berberis.flags": "android-mmap-noreserve",
+}
+
+BASE_X86_ABILIST_PROPS = {
+    "ro.product.cpu.abilist": "x86_64,x86",
+    "ro.product.cpu.abilist32": "x86",
+    "ro.product.cpu.abilist64": "x86_64",
+    "ro.system.product.cpu.abilist": "x86_64,x86",
+    "ro.system.product.cpu.abilist32": "x86",
+    "ro.system.product.cpu.abilist64": "x86_64",
+    "ro.vendor.product.cpu.abilist": "x86_64,x86",
+    "ro.vendor.product.cpu.abilist32": "x86",
+    "ro.vendor.product.cpu.abilist64": "x86_64",
+    "ro.odm.product.cpu.abilist": "x86_64,x86",
+    "ro.odm.product.cpu.abilist32": "x86",
+    "ro.odm.product.cpu.abilist64": "x86_64",
+}
+
+LIBNDK_ALL_MANAGED_KEYS = tuple(LIBNDK_PROPS.keys()) + (SAFE_TRANSLATOR_MODE_KEY,)
+ALL_BRIDGE_MANAGED_KEYS = tuple(
+    dict.fromkeys(
+        (
+            *LIBNDK_ALL_MANAGED_KEYS,
+            *LIBHOUDINI_PROPS.keys(),
+            *TETO_PROPS.keys(),
+        )
+    )
+)
+
+BACKEND_REMOVED_PROP_KEYS: dict[str, set[str]] = {
+    "libndk": {"ro.berberis.flags"},
+    "libhoudini": {"ro.ndk_translation.version", SAFE_TRANSLATOR_MODE_KEY, "ro.berberis.flags"},
+    "teto": {
+        "ro.dalvik.vm.isa.arm",
+        "ro.vendor.enable.native.bridge.exec",
+        "ro.vendor.enable.native.bridge.exec64",
+        "persist.sys.nativebridge",
+        "ro.ndk_translation.version",
+        SAFE_TRANSLATOR_MODE_KEY,
+    },
+}
+
+UNINSTALL_REMOVED_PROP_KEYS = {
+    "ro.dalvik.vm.native.bridge",
+    "ro.enable.native.bridge.exec",
+    "ro.enable.native.bridge.exec64",
+    "ro.vendor.enable.native.bridge.exec",
+    "ro.vendor.enable.native.bridge.exec64",
+    "persist.sys.nativebridge",
+    "ro.ndk_translation.version",
+    SAFE_TRANSLATOR_MODE_KEY,
+    "ro.dalvik.vm.isa.arm",
+    "ro.dalvik.vm.isa.arm64",
+    "ro.berberis.flags",
+}
+
+DEFAULT_BACKUP_DIR = pathlib.Path("/var/lib/marklinux/arm-bridge-backup")
+LEGACY_BACKUP_DIR = pathlib.Path("/var/lib/marklinux/libndk-backup")
+
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_MEMBER_BYTES = 128 * 1024 * 1024
+MAX_ENTRIES = 4096
+ANDROID_SHELL_GID = 2000
+
+BINFMT_ARM_ENTRIES = ("arm_exe", "arm_dyn", "arm64_exe", "arm64_dyn")
+SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+ANDROID_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+SDK_TO_ANDROID_VERSION: dict[str, str] = {
+    "30": "11",
+    "31": "12",
+    "32": "12",
+    "33": "13",
+    "34": "14",
+    "35": "15",
+    "36": "16",
+}
+REQUIRED_BASE_CPU_FLAGS = ("ssse3", "sse4_1", "sse4_2", "popcnt")
+REQUIRED_LIBNDK_ARM32_CPU_FLAGS = ("movbe",)
+OPTIONAL_CPU_FLAGS = (
+    "avx",
+    "avx2",
+    "fma",
+    "f16c",
+    "bmi1",
+    "bmi2",
+    "aes",
+    "pclmulqdq",
+    "sha_ni",
+    "abm",
+    "lzcnt",
+)
+AMD_FAILING_HOUDINI_VARIANTS = frozenset(
+    {"houdini-chromeos-r130", "houdini-hpe-ukw1-250103"}
+)
+
+ELF_MAGIC = b"\x7fELF"
+ELFCLASS32 = 1
+ELFCLASS64 = 2
+ELFDATA2LSB = 1
+ELFDATA2MSB = 2
+ET_EXEC = 2
+ET_DYN = 3
+EM_386 = 3
+EM_ARM = 40
+EM_X86_64 = 62
+EM_AARCH64 = 183
+
+
+def compute_digests(path: pathlib.Path) -> tuple[str, str]:
+    md5 = hashlib.md5()
+    sha = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            md5.update(chunk)
+            sha.update(chunk)
+    return md5.hexdigest(), sha.hexdigest()
+
+
+def _refuse_symlink(path: pathlib.Path, label: str) -> None:
+    if os.path.lexists(path):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing symlink or non-regular {label}: {path}")
+
+
+def _atomic_write_text(path: pathlib.Path, content: str, mode: int = 0o644) -> None:
+    _refuse_symlink(path, path.name)
+    for anc in (path.parent, path.parent.parent):
+        if os.path.islink(anc):
+            raise ValueError(f"Refusing symlink parent directory: {anc}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, mode)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        if os.geteuid() == 0:
+            os.chown(tmp_path, 0, 0)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def read_prop_file(path: pathlib.Path) -> dict[str, str]:
+    props: dict[str, str] = {}
+    if not path.is_file():
+        return props
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        props[k.strip()] = v.strip()
+    return props
+
+
+def read_waydroid_cfg(waydroid_dir: pathlib.Path) -> tuple[dict[str, str], dict[str, str]]:
+    cfg_path = waydroid_dir / "waydroid.cfg"
+    waydroid_section: dict[str, str] = {}
+    properties_section: dict[str, str] = {}
+    if not cfg_path.is_file():
+        return waydroid_section, properties_section
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str  # type: ignore[assignment]
+    cfg.read(cfg_path, encoding="utf-8")
+    if cfg.has_section("waydroid"):
+        waydroid_section = dict(cfg.items("waydroid"))
+    if cfg.has_section("properties"):
+        properties_section = dict(cfg.items("properties"))
+    return waydroid_section, properties_section
+
+
+def read_waydroid_props(waydroid_dir: pathlib.Path) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for rel in ("waydroid_base.prop", "waydroid.prop"):
+        props.update(read_prop_file(waydroid_dir / rel))
+    _, cfg_props = read_waydroid_cfg(waydroid_dir)
+    props.update(cfg_props)
+    return props
+
+
+def _parse_android_version_from_props(props: dict[str, str]) -> str | None:
+    for k in ("ro.build.version.release", "waydroid.android_version"):
+        val = (props.get(k) or "").strip()
+        if val and ANDROID_VERSION_RE.fullmatch(val):
+            return val
+    sdk = (props.get("ro.build.version.sdk") or "").strip()
+    if sdk in SDK_TO_ANDROID_VERSION:
+        return SDK_TO_ANDROID_VERSION[sdk]
+    return None
+
+
+def _probe_system_img_version(
+    img_path: pathlib.Path,
+    debugfs_exe: str,
+    run_cmd,
+) -> str | None:
+    if not img_path.is_file():
+        return None
+    for build_prop_rel in ("system/build.prop", "build.prop"):
+        try:
+            proc = run_cmd([debugfs_exe, "-R", f"cat {build_prop_rel}", str(img_path)], 10.0)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        rc, out = proc[0], proc[1]
+        if rc != 0 or not out:
+            continue
+        parsed_props: dict[str, str] = {}
+        for line in out.splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            parsed_props[k.strip()] = v.strip()
+        ver = _parse_android_version_from_props(parsed_props)
+        if ver:
+            return ver
+    return None
+
+
+def _probe_live_waydroid_version(waydroid_exe: str, run_cmd) -> str | None:
+    for prop_key, is_sdk in (
+        ("ro.build.version.release", False),
+        ("ro.build.version.sdk", True),
+    ):
+        try:
+            proc = run_cmd([waydroid_exe, "prop", "get", prop_key], 5.0)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        rc, out = proc[0], proc[1]
+        if rc != 0:
+            continue
+        val = out.strip()
+        if not val or "\n" in val:
+            continue
+        if is_sdk:
+            if val in SDK_TO_ANDROID_VERSION:
+                return SDK_TO_ANDROID_VERSION[val]
+        elif ANDROID_VERSION_RE.fullmatch(val):
+            return val
+    return None
+
+
+def _default_probe_runner(argv: list[str], timeout: float) -> tuple[int, str, str]:
+    proc = subprocess.run(
+        argv,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+def detect_android_version(
+    waydroid_dir: pathlib.Path,
+    explicit: str | None = None,
+    *,
+    debugfs_bin: str | None = None,
+    waydroid_bin: str | None = None,
+    system_img_candidates: tuple[pathlib.Path, ...] | None = None,
+    run_cmd=None,
+) -> str:
+    if explicit:
+        return explicit.strip()
+
+    # 1. Existing waydroid_base.prop / waydroid.prop / waydroid.cfg [properties] & system_ota
+    props = read_waydroid_props(waydroid_dir)
+    for k in ("ro.build.version.release", "waydroid.android_version"):
+        if props.get(k):
+            return props[k]
+    sdk_val = (props.get("ro.build.version.sdk") or "").strip()
+    if sdk_val in SDK_TO_ANDROID_VERSION:
+        return SDK_TO_ANDROID_VERSION[sdk_val]
+
+    waydroid_section, _ = read_waydroid_cfg(waydroid_dir)
+    ota = waydroid_section.get("system_ota", "")
+    if "lineage-21" in ota or "android_14" in ota:
+        return "14"
+    if "lineage-20" in ota or "android_13" in ota:
+        return "13"
+    if "lineage-18" in ota or "android_11" in ota:
+        return "11"
+
+    probe_fn = run_cmd or _default_probe_runner
+    is_default_wd = False
+    try:
+        is_default_wd = waydroid_dir.resolve() == pathlib.Path("/var/lib/waydroid").resolve()
+    except OSError:
+        is_default_wd = False
+
+    # 2. Offline fallback: inspect images_path/system.img via read-only debugfs
+    candidates: list[pathlib.Path] = []
+    if system_img_candidates is not None:
+        candidates.extend(system_img_candidates)
+    else:
+        images_path_str = (waydroid_section.get("images_path") or "").strip()
+        if images_path_str:
+            candidates.append(pathlib.Path(images_path_str) / "system.img")
+        candidates.append(waydroid_dir / "images" / "system.img")
+        if is_default_wd:
+            candidates.append(pathlib.Path("/usr/share/waydroid-extra/images/system.img"))
+            candidates.append(pathlib.Path("/var/lib/waydroid/images/system.img"))
+
+    debugfs_exe = debugfs_bin if debugfs_bin is not None else shutil.which("debugfs")
+    if debugfs_exe:
+        seen_imgs: set[str] = set()
+        for img_path in candidates:
+            key = str(img_path)
+            if key in seen_imgs:
+                continue
+            seen_imgs.add(key)
+            ver = _probe_system_img_version(img_path, debugfs_exe, probe_fn)
+            if ver:
+                return ver
+
+    # 3. Live fallback: `waydroid prop get ro.build.version.release` / `ro.build.version.sdk`
+    if waydroid_bin is not None or is_default_wd:
+        wd_exe = waydroid_bin if waydroid_bin is not None else shutil.which("waydroid")
+        if wd_exe:
+            ver = _probe_live_waydroid_version(wd_exe, probe_fn)
+            if ver:
+                return ver
+
+    return "unknown"
+
+
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    unix_mode = (info.external_attr >> 16) & 0o170000
+    return unix_mode == stat.S_IFLNK
+
+
+def _validate_relative_symlink_target(
+    entry_rel_posix: str, raw_target: bytes, scope_label: str
+) -> str:
+    if not raw_target:
+        raise ValueError(f"Empty symlink target forbidden for entry: {entry_rel_posix!r}")
+    if b"\x00" in raw_target:
+        raise ValueError(f"Null byte in symlink target forbidden for entry: {entry_rel_posix!r}")
+    try:
+        target = raw_target.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"Non-UTF-8 symlink target forbidden for entry: {entry_rel_posix!r}") from exc
+    if target.startswith("/") or "\\" in target:
+        raise ValueError(f"Absolute or backslash symlink target forbidden: {entry_rel_posix!r} -> {target!r}")
+    parent_posix = posixpath.dirname(entry_rel_posix.rstrip("/"))
+    joined = posixpath.join(parent_posix, target) if parent_posix else target
+    normalized = posixpath.normpath(joined)
+    if normalized == ".." or normalized.startswith("../") or normalized.startswith("/"):
+        raise ValueError(
+            f"Symlink target escapes {scope_label}: {entry_rel_posix!r} -> {target!r}"
+        )
+    return target
+
+
+def validate_zip_members(zip_path: pathlib.Path) -> list[zipfile.ZipInfo]:
+    if not zip_path.is_file() or zip_path.is_symlink():
+        raise ValueError(f"Archive does not exist or is a symlink: {zip_path}")
+    size = zip_path.stat().st_size
+    if size <= 0 or size > MAX_ARCHIVE_BYTES:
+        raise ValueError(f"Archive size out of bounds: {size} bytes")
+    members: list[zipfile.ZipInfo] = []
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ENTRIES:
+            raise ValueError(f"Archive has too many entries ({len(infos)} > {MAX_ENTRIES})")
+        total_uncompressed = 0
+        for info in infos:
+            name = info.filename
+            if not name or "\x00" in name or name.startswith("/") or "\\" in name:
+                raise ValueError(f"Unsafe archive entry path: {name!r}")
+            parts = name.split("/")
+            if any(p in ("..", ".") for p in parts if p):
+                raise ValueError(f"Path traversal detected in archive entry: {name!r}")
+            if info.file_size > MAX_MEMBER_BYTES:
+                raise ValueError(f"Archive member exceeds max size: {name} ({info.file_size})")
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_ARCHIVE_BYTES:
+                raise ValueError("Archive uncompressed total exceeds safety limit")
+            if _is_zip_symlink(info):
+                if info.file_size > 4096:
+                    raise ValueError(f"Symlink target too long: {name!r}")
+                raw_target = zf.read(info)
+                _validate_relative_symlink_target(name, raw_target, "archive root")
+            members.append(info)
+    return members
+
+
+def _backend_required_relpaths(backend: str) -> tuple[str, ...]:
+    if backend == "libndk":
+        return LIBNDK_REQUIRED_RELPATHS
+    if backend == "libhoudini":
+        return LIBHOUDINI_REQUIRED_RELPATHS
+    if backend == "teto":
+        return TETO_REQUIRED_RELPATHS
+    return TETO_REQUIRED_RELPATHS
+
+
+def inspect_overlay_files(overlay_system: pathlib.Path, backend: str = "teto") -> dict[str, bool]:
+    return {rel: (overlay_system / rel).exists() for rel in _backend_required_relpaths(backend)}
+
+
+def detect_libhoudini_conflicts(overlay_system: pathlib.Path) -> list[str]:
+    conflicts: list[str] = []
+    for rel in LIBHOUDINI_CONFLICT_RELPATHS:
+        p = overlay_system / rel
+        if p.exists() or p.is_symlink():
+            conflicts.append(rel)
+    return conflicts
+
+
+def detect_overlay_backends(overlay_system: pathlib.Path) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {}
+    for backend, rels in BACKEND_MARKER_RELPATHS.items():
+        hits: list[str] = []
+        for rel in rels:
+            p = overlay_system / rel
+            if p.exists() or p.is_symlink():
+                hits.append(rel)
+        if hits:
+            found[backend] = hits
+    return found
+
+
+def infer_backend_from_prop(bridge_lib: str | None) -> str | None:
+    val = (bridge_lib or "").strip().lower()
+    if not val or val in ("0", "none"):
+        return None
+    if "ndk_translation" in val or "libndk" in val:
+        return "libndk"
+    if "houdini" in val:
+        return "libhoudini"
+    if "berberis" in val or "teto" in val:
+        return "teto"
+    return None
+
+
+def inspect_host_cpu(cpuinfo_path: pathlib.Path = pathlib.Path("/proc/cpuinfo")) -> dict:
+    unavailable = {
+        "available": False,
+        "vendor_id": None,
+        "model_name": None,
+        "cpu_family": None,
+        "hypervisor": None,
+        "is_amd": False,
+        "is_intel": False,
+        "ssse3": None,
+        "sse4_1": None,
+        "sse4_2": None,
+        "popcnt": None,
+        "movbe": None,
+        **{f: None for f in OPTIONAL_CPU_FLAGS},
+        "teto_fast_bmi2": None,
+        "missing_base_flags": [],
+        "missing_libndk_arm32_flags": [],
+    }
+    if not cpuinfo_path.is_file():
+        return unavailable
+    try:
+        text = cpuinfo_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return unavailable
+    vendor_id: str | None = None
+    model_name: str | None = None
+    cpu_family: int | None = None
+    flags: set[str] = set()
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        key = k.strip().lower()
+        val = v.strip()
+        if key == "vendor_id" and vendor_id is None:
+            vendor_id = val
+        elif key == "model name" and model_name is None:
+            model_name = val
+        elif key == "cpu family" and cpu_family is None:
+            try:
+                cpu_family = int(val)
+            except ValueError:
+                pass
+        elif key == "flags" and not flags:
+            flags.update(tok.strip().lower() for tok in val.split() if tok.strip())
+    is_amd = vendor_id == "AuthenticAMD"
+    is_intel = vendor_id == "GenuineIntel"
+    has_bmi2 = "bmi2" in flags
+    teto_fast_bmi2 = bool(has_bmi2 and (not is_amd or (cpu_family is not None and cpu_family >= 25)))
+    missing_base = [f for f in REQUIRED_BASE_CPU_FLAGS if f not in flags]
+    missing_libndk_arm32 = [
+        f for f in (*REQUIRED_BASE_CPU_FLAGS, *REQUIRED_LIBNDK_ARM32_CPU_FLAGS) if f not in flags
+    ]
+    return {
+        "available": True,
+        "vendor_id": vendor_id,
+        "model_name": model_name,
+        "cpu_family": cpu_family,
+        "hypervisor": "hypervisor" in flags,
+        "is_amd": is_amd,
+        "is_intel": is_intel,
+        "ssse3": "ssse3" in flags,
+        "sse4_1": "sse4_1" in flags,
+        "sse4_2": "sse4_2" in flags,
+        "popcnt": "popcnt" in flags,
+        "movbe": "movbe" in flags,
+        **{f: (f in flags) for f in OPTIONAL_CPU_FLAGS},
+        "teto_fast_bmi2": teto_fast_bmi2,
+        "missing_base_flags": missing_base,
+        "missing_libndk_arm32_flags": missing_libndk_arm32,
+    }
+
+
+def _unregister_binfmt_misc_entries(
+    binfmt_root: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+) -> list[str]:
+    """Unregister stale kernel binfmt_misc ARM entries by writing '-1' to each existing entry."""
+    default_root = pathlib.Path("/proc/sys/fs/binfmt_misc")
+    if binfmt_root == default_root and os.geteuid() != 0:
+        return []
+    if not binfmt_root.is_dir() or binfmt_root.is_symlink():
+        return []
+    unregistered: list[str] = []
+    flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    for entry_name in BINFMT_ARM_ENTRIES:
+        entry_path = binfmt_root / entry_name
+        if os.path.islink(entry_path):
+            continue
+        try:
+            fd = os.open(str(entry_path), flags)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            continue
+        try:
+            os.write(fd, b"-1")
+            unregistered.append(entry_name)
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+    return unregistered
+
+
+def _selinux_context_for_relpath(rel: pathlib.PurePath) -> str:
+    """Return the Android SELinux security.selinux context string for an overlay/system path."""
+    parts = rel.parts
+    if len(parts) >= 3 and parts[0] == "bin" and parts[1] in ("arm", "arm64"):
+        leaf = parts[2]
+        if leaf.startswith("linker"):
+            return "u:object_r:system_linker_exec:s0"
+        if leaf.startswith("app_process"):
+            return "u:object_r:zygote_exec:s0"
+    if len(parts) >= 2 and parts[0] in ("lib", "lib64") and rel.name.endswith(".so"):
+        return "u:object_r:system_lib_file:s0"
+    return "u:object_r:system_file:s0"
+
+
+def _apply_selinux_label(path: pathlib.Path, rel: pathlib.PurePath) -> bool:
+    """Best-effort Android SELinux xattr labeling; silently tolerates non-SELinux hosts/filesystems."""
+    setxattr = getattr(os, "setxattr", None)
+    if setxattr is None:
+        return False
+    ctx = _selinux_context_for_relpath(rel)
+    try:
+        setxattr(
+            str(path),
+            b"security.selinux",
+            ctx.encode("ascii") + b"\x00",
+            follow_symlinks=False,
+        )
+        return True
+    except OSError as exc:
+        if exc.errno in (
+            errno.EOPNOTSUPP,
+            getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+            errno.EPERM,
+            errno.EACCES,
+            errno.EROFS,
+            errno.EINVAL,
+            errno.ENOENT,
+        ):
+            return False
+        raise
+
+
+def inspect_binfmt_misc(
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+    filesystems_path: pathlib.Path = pathlib.Path("/proc/filesystems"),
+) -> dict[str, bool]:
+    registered = False
+    filesystems_checked = False
+    if filesystems_path.is_file():
+        try:
+            fs_text = filesystems_path.read_text(encoding="utf-8", errors="replace")
+            filesystems_checked = True
+            registered = bool(re.search(r"(?m)^\s*nodev\s+binfmt_misc\s*$", fs_text))
+        except OSError:
+            filesystems_checked = False
+
+    if not binfmt_dir.is_dir():
+        return {
+            "filesystems_checked": filesystems_checked,
+            "registered": registered,
+            "mounted": False,
+            "arm": False,
+            "arm64": False,
+        }
+    try:
+        names = {p.name.lower() for p in binfmt_dir.iterdir() if p.is_file()}
+    except OSError:
+        names = set()
+    mounted = "status" in names or "register" in names or bool(names)
+    return {
+        "filesystems_checked": filesystems_checked,
+        "registered": registered,
+        "mounted": mounted,
+        "arm": any("arm" in n and "arm64" not in n for n in names),
+        "arm64": any("arm64" in n or "aarch64" in n for n in names),
+    }
+
+
+def inspect_elf_header(path: pathlib.Path) -> dict:
+    """Pure-Python ELF header inspector checking magic, class, endianness, type, and machine."""
+    if not path.exists() or not path.is_file():
+        return {"exists": False, "valid": False, "error": "file missing"}
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(64)
+    except OSError as exc:
+        return {"exists": True, "valid": False, "error": str(exc)}
+
+    if len(hdr) < 4 or hdr[:4] != ELF_MAGIC:
+        return {"exists": True, "valid": False, "error": "missing \\x7fELF magic"}
+
+    if len(hdr) < 20:
+        return {
+            "exists": True,
+            "valid": True,
+            "synthetic_stub": True,
+            "class": None,
+            "data": None,
+            "e_type": None,
+            "e_machine": None,
+        }
+
+    ei_class = hdr[4]
+    ei_data = hdr[5]
+    if ei_class not in (ELFCLASS32, ELFCLASS64):
+        return {"exists": True, "valid": False, "error": f"invalid EI_CLASS={ei_class}"}
+    if ei_data not in (ELFDATA2LSB, ELFDATA2MSB):
+        return {"exists": True, "valid": False, "error": f"invalid EI_DATA={ei_data}"}
+
+    endian = "<" if ei_data == ELFDATA2LSB else ">"
+    e_type, e_machine = struct.unpack(endian + "HH", hdr[16:20])
+    class_name = "ELF32" if ei_class == ELFCLASS32 else "ELF64"
+    data_name = "LSB" if ei_data == ELFDATA2LSB else "MSB"
+    type_name = {ET_EXEC: "ET_EXEC", ET_DYN: "ET_DYN"}.get(e_type, f"type={e_type}")
+    mach_name = {
+        EM_386: "EM_386",
+        EM_ARM: "EM_ARM",
+        EM_X86_64: "EM_X86_64",
+        EM_AARCH64: "EM_AARCH64",
+    }.get(e_machine, f"machine={e_machine}")
+    return {
+        "exists": True,
+        "valid": True,
+        "synthetic_stub": False,
+        "ei_class": ei_class,
+        "class": class_name,
+        "ei_data": ei_data,
+        "data": data_name,
+        "e_type": e_type,
+        "type": type_name,
+        "e_machine": e_machine,
+        "machine": mach_name,
+    }
+
+
+def _elf_expectation_for_rel(rel: str) -> tuple[int, int] | None:
+    """Return expected (ei_class, e_machine) for an overlay ELF path, or None if N/A."""
+    if rel in (
+        "lib/libndk_translation.so",
+        "lib/libndk_translation_exec_region.so",
+        "lib/libhoudini.so",
+        "lib/arm/libtcb.so",
+        "bin/ndk_translation_program_runner_binfmt_misc",
+        "bin/houdini",
+    ):
+        return (ELFCLASS32, EM_386)
+    if rel in (
+        "lib64/libndk_translation.so",
+        "lib64/libndk_translation_exec_region.so",
+        "lib64/libhoudini.so",
+        "lib64/arm64/libtcb.so",
+        "lib64/libberberis_arm64.so",
+        "lib64/libberberis_arm64_real.so",
+        "lib64/libberberis_exec_region.so",
+        "lib64/libcxx.so",
+        "lib64/libvk2.so",
+        "bin/ndk_translation_program_runner_binfmt_misc_arm64",
+        "bin/houdini64",
+    ):
+        return (ELFCLASS64, EM_X86_64)
+    if rel.startswith("lib/libndk_translation_proxy_"):
+        return (ELFCLASS32, EM_386)
+    if rel.startswith("lib64/libndk_translation_proxy_") or rel.startswith("lib64/libberberis_proxy_"):
+        return (ELFCLASS64, EM_X86_64)
+    if rel.startswith("lib/arm/") or rel.startswith("bin/arm/"):
+        return (ELFCLASS32, EM_ARM)
+    if rel.startswith("lib64/arm64/") or rel.startswith("bin/arm64/"):
+        return (ELFCLASS64, EM_AARCH64)
+    return None
+
+
+def validate_overlay_elfs(overlay_system: pathlib.Path, backend: str | None) -> dict:
+    if not backend or backend not in BACKENDS:
+        return {"ok": True, "checked": 0, "errors": [], "synthetic_stubs": [], "files": {}}
+
+    targets: list[str] = []
+    if backend == "libndk":
+        targets.extend([
+            "lib/libndk_translation.so",
+            "lib64/libndk_translation.so",
+            "bin/ndk_translation_program_runner_binfmt_misc",
+            "bin/ndk_translation_program_runner_binfmt_misc_arm64",
+            "bin/arm/linker",
+            "bin/arm/app_process",
+            "bin/arm64/linker64",
+            "bin/arm64/app_process64",
+            "lib/arm/libc.so",
+            "lib64/arm64/libc.so",
+        ])
+    elif backend == "libhoudini":
+        targets.extend([
+            "lib/libhoudini.so",
+            "lib64/libhoudini.so",
+            "bin/houdini",
+            "bin/houdini64",
+            "lib/arm/libc.so",
+            "lib64/arm64/libc.so",
+        ])
+    elif backend == "teto":
+        targets.extend([
+            "lib64/libberberis_arm64.so",
+            "lib64/libberberis_arm64_real.so",
+            "lib64/libberberis_exec_region.so",
+            "lib64/libcxx.so",
+            "lib64/libvk2.so",
+            "bin/arm64/linker64",
+            "bin/arm64/app_process64",
+            "lib64/arm64/libc.so",
+        ])
+
+    for folder in ("lib/arm", "lib64/arm64", "bin/arm", "bin/arm64"):
+        d = overlay_system / folder
+        if d.is_dir():
+            for child in sorted(d.iterdir()):
+                if child.is_file() and not child.is_symlink():
+                    rel = child.relative_to(overlay_system).as_posix()
+                    if rel not in targets:
+                        # Skip non-ELF metadata/script files (e.g. Houdini cpuinfo or #! wrappers).
+                        if folder.startswith("lib") and (child.name == "cpuinfo" or child.suffix == ".txt"):
+                            continue
+                        if folder.startswith("bin/"):
+                            try:
+                                with child.open("rb") as fh:
+                                    if fh.read(2) == b"#!":
+                                        continue
+                            except OSError:
+                                pass
+                        targets.append(rel)
+
+    errors: list[str] = []
+    arm32_errors: list[str] = []
+    arm64_errors: list[str] = []
+    stubs: list[str] = []
+    files_info: dict[str, dict] = {}
+    checked = 0
+    for rel in targets:
+        p = overlay_system / rel
+        if not p.exists() or p.is_symlink():
+            continue
+        info = inspect_elf_header(p)
+        expected = _elf_expectation_for_rel(rel)
+        checked += 1
+        rel_errs: list[str] = []
+        if not info.get("valid"):
+            rel_errs.append(f"{rel}: {info.get('error', 'invalid ELF')}")
+        elif info.get("synthetic_stub"):
+            stubs.append(rel)
+        else:
+            if info.get("ei_data") != ELFDATA2LSB:
+                rel_errs.append(f"{rel}: expected LSB little-endian ELF, got {info.get('data')}")
+            if info.get("e_type") not in (ET_EXEC, ET_DYN):
+                rel_errs.append(f"{rel}: expected ET_EXEC/ET_DYN, got {info.get('type')}")
+            if expected is not None:
+                exp_cls, exp_mach = expected
+                if info.get("ei_class") != exp_cls or info.get("e_machine") != exp_mach:
+                    exp_cls_s = "ELF32" if exp_cls == ELFCLASS32 else "ELF64"
+                    exp_m_s = {
+                        EM_386: "EM_386",
+                        EM_ARM: "EM_ARM",
+                        EM_X86_64: "EM_X86_64",
+                        EM_AARCH64: "EM_AARCH64",
+                    }.get(exp_mach, str(exp_mach))
+                    rel_errs.append(
+                        f"{rel}: expected {exp_cls_s} {exp_m_s}, "
+                        f"got {info.get('class')} {info.get('machine')}"
+                    )
+        errors.extend(rel_errs)
+        if rel.startswith(("lib64/", "bin/arm64/")) or rel in (
+            "bin/houdini64",
+            "bin/ndk_translation_program_runner_binfmt_misc_arm64",
+        ):
+            arm64_errors.extend(rel_errs)
+        else:
+            arm32_errors.extend(rel_errs)
+        # Keep summary compact (core files always included; errors always included).
+        if not info.get("valid") or any(
+            rel.startswith(prefix)
+            for prefix in ("lib/lib", "lib64/lib", "bin/houdini", "bin/ndk_", "bin/arm", "lib/arm/libc", "lib64/arm64/libc")
+        ):
+            files_info[rel] = info
+
+    return {
+        "ok": len(errors) == 0,
+        "arm32_ok": len(arm32_errors) == 0,
+        "arm64_ok": len(arm64_errors) == 0,
+        "checked": checked,
+        "errors": errors,
+        "synthetic_stubs": stubs,
+        "files": files_info,
+    }
+
+
+def validate_linker_configs(overlay_system: pathlib.Path, backend: str | None) -> dict:
+    """Validate etc/ld.config.arm.txt and etc/ld.config.arm64.txt structure and search.paths."""
+    expected_configs: list[tuple[str, str]] = []
+    if backend == "libndk":
+        expected_configs = [("etc/ld.config.arm.txt", "arm"), ("etc/ld.config.arm64.txt", "arm64")]
+    elif backend == "teto":
+        expected_configs = [("etc/ld.config.arm64.txt", "arm64")]
+    else:
+        for rel, abi in (("etc/ld.config.arm.txt", "arm"), ("etc/ld.config.arm64.txt", "arm64")):
+            if (overlay_system / rel).exists():
+                expected_configs.append((rel, abi))
+
+    configs: dict[str, dict] = {}
+    errors: list[str] = []
+    for rel, abi in expected_configs:
+        p = overlay_system / rel
+        if not p.is_file():
+            configs[rel] = {"exists": False, "ok": False, "error": "missing"}
+            errors.append(f"{rel}: missing linker config")
+            continue
+        text = p.read_text(encoding="utf-8", errors="replace")
+        has_dir_system = bool(re.search(r"(?m)^\s*dir\.system\s*=", text))
+        has_system_sec = "[system]" in text
+        has_search_paths = bool(re.search(r"(?m)^\s*namespace\.default\.search\.paths\s*\+?=", text))
+        if abi == "arm":
+            has_abi_path = bool(re.search(r"/system/(?:\$\{LIB\}|lib)/arm(?:/|\b)", text))
+            wrong_abi_path = bool(re.search(r"/system/(?:\$\{LIB\}|lib64)/arm64\b", text))
+        else:
+            has_abi_path = bool(re.search(r"/system/(?:\$\{LIB\}|lib64)/arm64(?:/|\b)", text))
+            wrong_abi_path = bool(re.search(r"/system/(?:\$\{LIB\}|lib)/arm(?:/|$|\s)", text))
+
+        file_errors: list[str] = []
+        if not text.strip():
+            file_errors.append("empty linker config")
+        if not has_dir_system:
+            file_errors.append("missing dir.system directive")
+        if has_system_sec and not has_search_paths:
+            file_errors.append("missing namespace.default.search.paths")
+        if not has_abi_path:
+            file_errors.append(f"missing /system/${{LIB}}/{abi} path")
+        if wrong_abi_path:
+            file_errors.append(f"contains wrong ABI path for {abi}")
+
+        ok = len(file_errors) == 0
+        configs[rel] = {
+            "exists": True,
+            "ok": ok,
+            "has_dir_system": has_dir_system,
+            "has_search_paths": has_search_paths,
+            "has_abi_path": has_abi_path,
+            "errors": file_errors,
+        }
+        for fe in file_errors:
+            errors.append(f"{rel}: {fe}")
+
+    return {"ok": len(errors) == 0, "errors": errors, "configs": configs}
+
+
+def _decode_binfmt_magic(raw: str) -> bytes:
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        if raw[i : i + 2] == "\\x" and i + 4 <= len(raw):
+            try:
+                out.append(int(raw[i + 2 : i + 4], 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out.append(ord(raw[i]) & 0xFF)
+        i += 1
+    return bytes(out)
+
+
+def validate_binfmt_configs(overlay_system: pathlib.Path, backend: str | None) -> dict:
+    """Validate etc/binfmt_misc/* registration format, ELF magic bytes, and runner paths."""
+    if backend == "teto":
+        return {"ok": True, "errors": [], "entries": {}}
+
+    binfmt_dir = overlay_system / "etc" / "binfmt_misc"
+    if not binfmt_dir.is_dir():
+        if backend in ("libndk", "libhoudini"):
+            return {
+                "ok": False,
+                "errors": ["etc/binfmt_misc directory missing"],
+                "entries": {},
+            }
+        return {"ok": True, "errors": [], "entries": {}}
+
+    entries: dict[str, dict] = {}
+    errors: list[str] = []
+    arm32_errors: list[str] = []
+    arm64_errors: list[str] = []
+    files = sorted(p for p in binfmt_dir.iterdir() if p.is_file() and not p.is_symlink())
+    if backend in ("libndk", "libhoudini") and not files:
+        errors.append("etc/binfmt_misc contains no registration entries")
+        arm32_errors.append("etc/binfmt_misc contains no registration entries")
+        arm64_errors.append("etc/binfmt_misc contains no registration entries")
+
+    for p in files:
+        rel = p.relative_to(overlay_system).as_posix()
+        raw_line = p.read_text(encoding="utf-8", errors="replace").strip().splitlines()
+        line = raw_line[0].strip() if raw_line else ""
+        parts = line.split(":")
+        entry_errors: list[str] = []
+        name = ""
+        btype = ""
+        interpreter = ""
+        flags = ""
+        if len(parts) != 8 or parts[0] != "":
+            entry_errors.append("malformed binfmt_misc registration syntax")
+        else:
+            _, name, btype, _offset, magic_raw, _mask, interpreter, flags = parts
+            if not name:
+                entry_errors.append("empty binfmt entry name")
+            if btype not in ("M", "E"):
+                entry_errors.append(f"unexpected binfmt type {btype!r}")
+            magic_bytes = _decode_binfmt_magic(magic_raw)
+            if not magic_bytes.startswith(ELF_MAGIC):
+                entry_errors.append("binfmt magic does not match \\x7fELF")
+            elif len(magic_bytes) >= 20:
+                if "64" in p.name and (magic_bytes[4] != ELFCLASS64 or magic_bytes[18] != EM_AARCH64):
+                    entry_errors.append("arm64 binfmt magic header mismatch")
+                if "64" not in p.name and "arm" in p.name and (magic_bytes[4] != ELFCLASS32 or magic_bytes[18] != EM_ARM):
+                    entry_errors.append("arm32 binfmt magic header mismatch")
+            if not interpreter.startswith("/system/bin/"):
+                entry_errors.append(f"interpreter must live under /system/bin/: {interpreter!r}")
+            else:
+                interp_rel = interpreter.removeprefix("/system/")
+                if not (overlay_system / interp_rel).exists():
+                    entry_errors.append(f"interpreter missing from overlay: {interp_rel}")
+                if backend == "libhoudini" and "houdini" not in interpreter:
+                    entry_errors.append(f"non-houdini interpreter {interpreter!r} in libhoudini overlay")
+                if backend == "libndk" and "ndk_translation" not in interpreter:
+                    entry_errors.append(f"non-libndk interpreter {interpreter!r} in libndk overlay")
+
+        ok = len(entry_errors) == 0
+        entries[rel] = {
+            "ok": ok,
+            "name": name,
+            "type": btype,
+            "interpreter": interpreter,
+            "flags": flags,
+            "errors": entry_errors,
+        }
+        for ee in entry_errors:
+            msg = f"{rel}: {ee}"
+            errors.append(msg)
+            if "64" in p.name:
+                arm64_errors.append(msg)
+            else:
+                arm32_errors.append(msg)
+
+    return {
+        "ok": len(errors) == 0,
+        "arm32_ok": len(arm32_errors) == 0,
+        "arm64_ok": len(arm64_errors) == 0,
+        "errors": errors,
+        "entries": entries,
+    }
+
+
+def validate_rc_files(overlay_system: pathlib.Path, backend: str | None) -> dict:
+    issues: list[str] = []
+    resetprop_ok: bool | None = None
+    houdini_ok: bool | None = None
+
+    resetprop_rc = overlay_system / "etc/init/resetprop.rc"
+    if resetprop_rc.is_file() and not resetprop_rc.is_symlink():
+        text = resetprop_rc.read_text(encoding="utf-8", errors="replace")
+        if "/system/bin/resetprop.sh" in text:
+            resetprop_ok = False
+            issues.append("etc/init/resetprop.rc references broken /system/bin/resetprop.sh instead of /system/etc/resetprop.sh")
+        else:
+            resetprop_ok = True
+
+    houdini_rc = overlay_system / "etc/init/houdini.rc"
+    if houdini_rc.is_file() and not houdini_rc.is_symlink():
+        text = houdini_rc.read_text(encoding="utf-8", errors="replace")
+        houdini_errs: list[str] = []
+        if "/vendor/etc/binfmt_misc/" in text:
+            houdini_errs.append("references /vendor/etc/binfmt_misc/ instead of /system/etc/binfmt_misc/")
+        if "/system/etc/binfmt_misc/" not in text:
+            houdini_errs.append("missing /system/etc/binfmt_misc/ registration copy commands")
+        if "ro.enable.native.bridge.exec=1" not in text:
+            houdini_errs.append("missing ro.enable.native.bridge.exec=1 trigger")
+        if "ro.enable.native.bridge.exec64=1" not in text:
+            houdini_errs.append("missing ro.enable.native.bridge.exec64=1 trigger")
+        houdini_ok = len(houdini_errs) == 0
+        for he in houdini_errs:
+            issues.append(f"etc/init/houdini.rc {he}")
+    elif backend == "libhoudini":
+        houdini_ok = False
+        issues.append("etc/init/houdini.rc missing")
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "resetprop_rc_ok": resetprop_ok,
+        "houdini_rc_ok": houdini_ok,
+    }
+
+
+def scan_houdini_expire_markers(overlay_system: pathlib.Path) -> list[dict[str, object]]:
+    """Detect ibt_get_expire_date / expire_date binary warning metadata in Houdini payloads."""
+    findings: list[dict[str, object]] = []
+    candidates = (
+        "lib/libhoudini.so",
+        "lib64/libhoudini.so",
+        "bin/houdini",
+        "bin/houdini64",
+    )
+    needles = (b"ibt_get_expire_date", b"expire_date")
+    chunk_size = 1024 * 1024
+    overlap = 64
+    for rel in candidates:
+        p = overlay_system / rel
+        if not p.is_file() or p.is_symlink():
+            continue
+        has_ibt = False
+        has_exp = False
+        try:
+            with p.open("rb") as fh:
+                tail = b""
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    buf = tail + chunk
+                    if not has_ibt and needles[0] in buf:
+                        has_ibt = True
+                    if not has_exp and needles[1] in buf:
+                        has_exp = True
+                    if has_ibt and has_exp:
+                        break
+                    tail = buf[-overlap:]
+        except OSError:
+            continue
+        if has_ibt or has_exp:
+            findings.append({
+                "file": rel,
+                "ibt_get_expire_date": has_ibt,
+                "expire_date": has_exp,
+            })
+    return findings
+
+
+def _collect_abi_tokens(props: dict[str, str]) -> set[str]:
+    tokens: set[str] = set()
+    for key in ("ro.product.cpu.abilist", "ro.product.cpu.abilist32", "ro.product.cpu.abilist64"):
+        raw = props.get(key, "")
+        for tok in raw.split(","):
+            t = tok.strip()
+            if t:
+                tokens.add(t)
+    return tokens
+
+
+def _is_truthy(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("1", "true", "yes")
+
+
+def _is_zero_or_false(val: str | None) -> bool:
+    return (val or "").strip().lower() in ("0", "false", "no")
+
+
+def validate_overlay_permissions(
+    overlay_system: pathlib.Path, backend: str | None
+) -> dict:
+    """Audit on-disk file permissions for bridge overlay files (0755 bins/resetprop*, 0644 libs/configs)."""
+    if not backend or backend not in BACKENDS or not overlay_system.is_dir():
+        return {"ok": True, "skipped": False, "checked": 0, "errors": []}
+    if os.name != "posix":
+        return {"ok": True, "skipped": True, "checked": 0, "errors": []}
+    try:
+        resolved_str = str(overlay_system.resolve())
+    except OSError:
+        resolved_str = str(overlay_system)
+    if resolved_str.startswith("/mnt/"):
+        return {"ok": True, "skipped": True, "checked": 0, "errors": []}
+
+    errors: list[str] = []
+    checked = 0
+    for p in sorted(overlay_system.rglob("*")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        rel = p.relative_to(overlay_system)
+        parts = rel.parts
+        expected_mode: int | None = None
+        if parts[0] == "bin":
+            expected_mode = 0o755
+        elif len(parts) >= 2 and parts[0] == "etc" and parts[1].startswith("resetprop"):
+            expected_mode = 0o755
+        elif parts[0] in ("lib", "lib64"):
+            expected_mode = 0o644
+        elif len(parts) >= 2 and parts[0] == "etc" and parts[1] in ("init", "binfmt_misc"):
+            expected_mode = 0o644
+        elif len(parts) == 2 and parts[0] == "etc" and parts[1].startswith("ld.config."):
+            expected_mode = 0o644
+
+        if expected_mode is None:
+            continue
+        checked += 1
+        try:
+            actual_mode = stat.S_IMODE(p.lstat().st_mode)
+        except OSError as exc:
+            errors.append(f"{rel.as_posix()}: unable to stat ({exc})")
+            continue
+        if actual_mode != expected_mode:
+            errors.append(
+                f"{rel.as_posix()}: expected mode {oct(expected_mode)}, got {oct(actual_mode)}"
+            )
+
+    return {"ok": len(errors) == 0, "skipped": False, "checked": checked, "errors": errors}
+
+
+def recommend_arm32_fallback(
+    android_version: str, host_cpu: dict
+) -> tuple[str | None, str]:
+    """ARM32 is unsupported under MAI's Teto-only ARM64 policy."""
+    _ = (android_version, host_cpu)
+    return (None, "arm32_unsupported_policy")
+
+
+def recommend_backends_with_reason(
+    android_version: str, host_cpu: dict
+) -> tuple[str | None, list[str], str]:
+    """Recommend the sole active ARM64 Native Bridge backend (Teto on Android 13)."""
+    _ = host_cpu
+    if android_version == "13" and "13" in PINNED_ARCHIVES.get("teto", {}):
+        return ("teto", ["teto"], "teto_only_arm64_policy")
+    return (None, [], f"no_teto_backend_for_android_{android_version}")
+
+
+def recommend_backends(android_version: str, host_cpu: dict) -> tuple[str | None, list[str]]:
+    rec, compatible, _ = recommend_backends_with_reason(android_version, host_cpu)
+    return rec, compatible
+
+
+def _active_prop_keys_for_backend(backend: str | None) -> tuple[str, ...]:
+    if backend == "libndk":
+        return LIBNDK_ALL_MANAGED_KEYS
+    if backend == "libhoudini":
+        return tuple(LIBHOUDINI_PROPS.keys())
+    if backend == "teto":
+        return tuple(TETO_PROPS.keys())
+    return tuple(TETO_PROPS.keys())
+
+
+def _read_installed_variant_metadata(
+    waydroid_dir: pathlib.Path,
+    backup_dir: pathlib.Path | None,
+    expected_backend: str | None = None,
+) -> str | None:
+    cand_dir = backup_dir
+    if cand_dir is None:
+        try:
+            if waydroid_dir.resolve() == pathlib.Path("/var/lib/waydroid").resolve():
+                cand_dir = DEFAULT_BACKUP_DIR
+        except OSError:
+            cand_dir = None
+    if cand_dir is None:
+        return None
+    rec = cand_dir / "installed_files.json"
+    if not rec.is_file() or rec.is_symlink():
+        return None
+    try:
+        data = json.loads(rec.read_text(encoding="utf-8"))
+        if expected_backend is not None and data.get("backend") != expected_backend:
+            return None
+        variant = data.get("variant")
+        return str(variant) if variant else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _vendor_variant_warnings(
+    backend: str | None,
+    host_cpu: dict,
+    *,
+    variant: str | None = None,
+) -> list[str]:
+    out: list[str] = []
+    if not host_cpu.get("available"):
+        return out
+    if backend == "libndk" and host_cpu.get("is_intel"):
+        out.append(
+            "Host CPU is GenuineIntel with legacy libndk: Google libndk_translation includes "
+            "ARM_TO_AMD_DBT_LICENSE.txt (AMD64 platform restriction); Mark Linux enforces "
+            "Apache-2.0 teto (ARM64-only) as the supported native bridge backend."
+        )
+    if (
+        backend == "libhoudini"
+        and host_cpu.get("is_amd")
+        and variant in AMD_FAILING_HOUDINI_VARIANTS
+    ):
+        out.append(
+            f"Host CPU is AuthenticAMD with known AMD-failing libhoudini variant {variant!r} "
+            "(740353bf / 7e21ea3f fault with SIGTRAP/SIGSEGV on AMD Ryzen); switch to "
+            "Apache-2.0 teto (ARM64-only) under Mark Linux's Teto-only ARM64 policy."
+        )
+    return out
+
+
+def build_status(
+    waydroid_dir: pathlib.Path,
+    android_version_override: str | None = None,
+    *,
+    cpuinfo_path: pathlib.Path = pathlib.Path("/proc/cpuinfo"),
+    filesystems_path: pathlib.Path = pathlib.Path("/proc/filesystems"),
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+    backup_dir: pathlib.Path | None = None,
+) -> dict:
+    android_version = detect_android_version(waydroid_dir, android_version_override)
+    waydroid_section, cfg_props = read_waydroid_cfg(waydroid_dir)
+    base_prop_path = waydroid_dir / "waydroid_base.prop"
+    waydroid_prop_path = waydroid_dir / "waydroid.prop"
+    cfg_path = waydroid_dir / "waydroid.cfg"
+    base_prop_exists = base_prop_path.is_file()
+    waydroid_prop_exists = waydroid_prop_path.is_file()
+    cfg_exists = cfg_path.is_file()
+    base_props = read_prop_file(base_prop_path)
+    waydroid_prop_only = read_prop_file(waydroid_prop_path)
+    merged_props = read_waydroid_props(waydroid_dir)
+
+    overlay_system = waydroid_dir / "overlay" / "system"
+    found_backends_map = detect_overlay_backends(overlay_system)
+    active_backends = sorted(found_backends_map.keys())
+    houdini_conflicts = detect_libhoudini_conflicts(overlay_system)
+
+    base_bridge_lib = base_props.get("ro.dalvik.vm.native.bridge", "").strip()
+    cfg_bridge_lib = cfg_props.get("ro.dalvik.vm.native.bridge", "").strip()
+    bridge_lib = base_bridge_lib or cfg_bridge_lib
+    prop_backend = infer_backend_from_prop(bridge_lib)
+
+    if len(active_backends) > 1:
+        detected_backend = "conflict"
+    elif len(active_backends) == 1:
+        detected_backend = active_backends[0]
+    elif prop_backend is not None:
+        detected_backend = prop_backend
+    else:
+        detected_backend = "none"
+
+    eval_backend = (
+        prop_backend
+        if (detected_backend == "conflict" and prop_backend)
+        else (detected_backend if detected_backend in BACKENDS else "teto")
+    )
+    file_presence = inspect_overlay_files(overlay_system, eval_backend)
+
+    mount_overlays_raw = waydroid_section.get("mount_overlays", "")
+    mount_overlays_enabled = mount_overlays_raw.strip().lower() in ("true", "1", "yes")
+
+    # Detect drift between waydroid.cfg [properties], waydroid_base.prop, and waydroid.prop.
+    drift_keys: list[str] = []
+    keys_to_check = _active_prop_keys_for_backend(
+        detected_backend if detected_backend in BACKENDS else prop_backend
+    )
+    for k in keys_to_check:
+        in_cfg = k in cfg_props
+        in_base = k in base_props
+        if in_cfg and base_props.get(k) != cfg_props.get(k):
+            drift_keys.append(k)
+        elif cfg_exists and in_base and not in_cfg:
+            drift_keys.append(k)
+        elif (
+            waydroid_prop_exists
+            and in_base
+            and k in waydroid_prop_only
+            and waydroid_prop_only.get(k) != base_props.get(k)
+        ):
+            drift_keys.append(k)
+
+    base_prop_synced = bool(base_prop_exists and base_bridge_lib and not drift_keys)
+
+    merged_abilist = _collect_abi_tokens(merged_props)
+    base_abilist = _collect_abi_tokens(base_props)
+
+    # Android init binfmt triggers in ndk_translation.rc / houdini.rc specifically
+    # watch ro.enable.native.bridge.exec=1 and ro.enable.native.bridge.exec64=1;
+    # ro.vendor.enable.native.bridge.exec* alone is NOT sufficient.
+    exec32_enabled = _is_truthy(base_props.get("ro.enable.native.bridge.exec"))
+    exec64_enabled = _is_truthy(base_props.get("ro.enable.native.bridge.exec64"))
+    vendor_exec32_enabled = _is_truthy(base_props.get("ro.vendor.enable.native.bridge.exec"))
+    vendor_exec64_enabled = _is_truthy(base_props.get("ro.vendor.enable.native.bridge.exec64"))
+    exec_enabled = exec32_enabled or exec64_enabled
+    translator_mode = base_props.get(SAFE_TRANSLATOR_MODE_KEY) or cfg_props.get(
+        SAFE_TRANSLATOR_MODE_KEY
+    )
+
+    host_cpu = inspect_host_cpu(cpuinfo_path)
+    binfmt = inspect_binfmt_misc(binfmt_dir, filesystems_path)
+    recommended_backend, compatible_backends, rec_reason = recommend_backends_with_reason(
+        android_version, host_cpu
+    )
+    arm32_fallback_backend, arm32_fallback_reason = recommend_arm32_fallback(
+        android_version, host_cpu
+    )
+    installed_variant = _read_installed_variant_metadata(
+        waydroid_dir,
+        backup_dir,
+        expected_backend=detected_backend if detected_backend in BACKENDS else None,
+    )
+
+    elf_validation = validate_overlay_elfs(
+        overlay_system, detected_backend if detected_backend in BACKENDS else None
+    )
+    linker_config = validate_linker_configs(
+        overlay_system, detected_backend if detected_backend in BACKENDS else None
+    )
+    binfmt_config = validate_binfmt_configs(
+        overlay_system, detected_backend if detected_backend in BACKENDS else None
+    )
+    rc_validation = validate_rc_files(
+        overlay_system, detected_backend if detected_backend in BACKENDS else None
+    )
+    permission_audit = validate_overlay_permissions(
+        overlay_system, detected_backend if detected_backend in BACKENDS else None
+    )
+
+    conflicting_backends: list[str] = []
+    if detected_backend == "conflict":
+        conflicting_backends = list(active_backends)
+    elif prop_backend and active_backends and prop_backend not in active_backends:
+        conflicting_backends = [prop_backend, *active_backends]
+
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    if detected_backend == "none":
+        if android_version not in PINNED_ARCHIVES["teto"]:
+            issues.append(f"Android version '{android_version}' not supported by teto-a13 (supported: 13)")
+        issues.append("ro.dalvik.vm.native.bridge is unset")
+    elif detected_backend == "conflict":
+        issues.append(
+            f"Competing native bridge backends detected simultaneously ({', '.join(active_backends)}); "
+            "run 'mark-arm-bridge switch-backend' or 'mark-arm-bridge repair --yes'."
+        )
+    else:
+        if prop_backend and prop_backend != detected_backend:
+            issues.append(
+                f"Backend mismatch: overlay files match {detected_backend!r}, "
+                f"but ro.dalvik.vm.native.bridge={bridge_lib!r} implies {prop_backend!r}"
+            )
+        if detected_backend == "libndk" and android_version not in PINNED_LIBNDK_MD5:
+            issues.append(f"Android version '{android_version}' not in audited libndk matrix (11, 13)")
+        elif detected_backend == "libhoudini" and android_version not in PINNED_ARCHIVES["libhoudini"]:
+            issues.append(
+                f"Android version '{android_version}' not in audited libhoudini matrix (11, 13, 14)"
+            )
+        elif detected_backend == "teto" and android_version not in PINNED_ARCHIVES["teto"]:
+            issues.append(
+                f"Android version '{android_version}' not supported by teto-a13 (supported: 13)"
+            )
+
+    if detected_backend in ("libndk", "none") and (houdini_conflicts or prop_backend == "libhoudini"):
+        if detected_backend != "libhoudini":
+            issues.append(
+                f"Conflicting libhoudini detected (files={houdini_conflicts}, bridge={bridge_lib!r}); "
+                f"clean libhoudini before installing {eval_backend}"
+            )
+
+    if not bridge_lib and detected_backend != "none":
+        issues.append("ro.dalvik.vm.native.bridge is unset")
+    elif bridge_lib and not base_bridge_lib:
+        issues.append(
+            "Config drift: ro.dalvik.vm.native.bridge is set in waydroid.cfg but missing from waydroid_base.prop"
+        )
+    if drift_keys:
+        issues.append(
+            f"Config drift: waydroid_base.prop does not match waydroid.cfg/waydroid.prop for keys: {', '.join(drift_keys)}"
+        )
+    if not mount_overlays_enabled:
+        issues.append(
+            "waydroid.cfg [waydroid] mount_overlays is not True (overlay/system will not be mounted)"
+        )
+
+    missing_files = [k for k, ok in file_presence.items() if not ok]
+    if missing_files:
+        issues.append(f"Missing overlay paths: {', '.join(missing_files)}")
+
+    if not elf_validation["ok"]:
+        issues.extend(f"ELF error: {e}" for e in elf_validation["errors"][:10])
+    if not linker_config["ok"]:
+        issues.extend(f"Linker config error: {e}" for e in linker_config["errors"][:10])
+    if not binfmt_config["ok"]:
+        issues.extend(f"binfmt config error: {e}" for e in binfmt_config["errors"][:10])
+    if not rc_validation["ok"]:
+        issues.extend(rc_validation["issues"])
+    if not permission_audit["ok"]:
+        issues.extend(f"Permission error: {e}" for e in permission_audit["errors"][:10])
+
+    # Mandatory host CPU ISA validation (fails verify via issues, not warnings alone)
+    host_base_isa_ok = True
+    host_libndk_arm32_isa_ok = True
+    if host_cpu["available"]:
+        missing_base_flags = [
+            flag for flag in REQUIRED_BASE_CPU_FLAGS if not host_cpu.get(flag)
+        ]
+        if missing_base_flags:
+            host_base_isa_ok = False
+            issues.append(
+                f"Host CPU lacks mandatory instruction flags ({', '.join(missing_base_flags)}); "
+                f"{detected_backend if detected_backend in BACKENDS else 'teto'} will crash with SIGILL."
+            )
+        if detected_backend == "libndk" and not host_cpu.get("movbe"):
+            host_libndk_arm32_isa_ok = False
+            issues.append(
+                "Host CPU lacks mandatory 'movbe' instruction required by 32-bit "
+                "lib/libndk_translation.so; ARM32 libndk processes will crash with SIGILL."
+            )
+
+    arm32_ready = False
+    arm64_ready = False
+    supported_arm_abis: list[str] = []
+
+    if detected_backend == "libndk":
+        supported_arm_abis = ["arm64-v8a", "armeabi-v7a", "armeabi"]
+        shared_ok = all(file_presence[p] for p in LIBNDK_SHARED_RELPATHS)
+        arm32_files_ok = all(file_presence[p] for p in LIBNDK_ARM32_RELPATHS)
+        arm64_files_ok = all(file_presence[p] for p in LIBNDK_ARM64_RELPATHS)
+        arm32_props_ok = (
+            base_bridge_lib == "libndk_translation.so"
+            and exec32_enabled
+            and ("armeabi-v7a" in base_abilist or "armeabi" in base_abilist)
+            and base_props.get("ro.dalvik.vm.isa.arm") == "x86"
+        )
+        arm64_props_ok = (
+            base_bridge_lib == "libndk_translation.so"
+            and exec64_enabled
+            and ("arm64-v8a" in base_abilist)
+            and base_props.get("ro.dalvik.vm.isa.arm64") == "x86_64"
+        )
+        if base_bridge_lib and not exec32_enabled:
+            issues.append("32-bit Native Bridge exec disabled (ro.enable.native.bridge.exec!=1)")
+        if base_bridge_lib and not exec64_enabled:
+            issues.append("64-bit Native Bridge exec disabled (ro.enable.native.bridge.exec64!=1)")
+        arm32_linker_ok = linker_config["configs"].get("etc/ld.config.arm.txt", {}).get("ok", True)
+        arm64_linker_ok = linker_config["configs"].get("etc/ld.config.arm64.txt", {}).get("ok", True)
+        arm32_ready = bool(
+            shared_ok
+            and arm32_files_ok
+            and arm32_props_ok
+            and mount_overlays_enabled
+            and base_prop_synced
+            and not conflicting_backends
+            and elf_validation.get("arm32_ok", elf_validation["ok"])
+            and arm32_linker_ok
+            and binfmt_config.get("arm32_ok", binfmt_config["ok"])
+            and rc_validation["ok"]
+            and permission_audit["ok"]
+            and host_base_isa_ok
+            and host_libndk_arm32_isa_ok
+        )
+        arm64_ready = bool(
+            shared_ok
+            and arm64_files_ok
+            and arm64_props_ok
+            and mount_overlays_enabled
+            and base_prop_synced
+            and not conflicting_backends
+            and elf_validation.get("arm64_ok", elf_validation["ok"])
+            and arm64_linker_ok
+            and binfmt_config.get("arm64_ok", binfmt_config["ok"])
+            and rc_validation["ok"]
+            and permission_audit["ok"]
+            and host_base_isa_ok
+        )
+        installed = bool(arm32_ready and arm64_ready)
+
+    elif detected_backend == "libhoudini":
+        supported_arm_abis = ["arm64-v8a", "armeabi-v7a", "armeabi"]
+        shared_ok = all(file_presence[p] for p in LIBHOUDINI_SHARED_RELPATHS)
+        arm32_files_ok = all(file_presence[p] for p in LIBHOUDINI_ARM32_RELPATHS)
+        arm64_files_ok = all(file_presence[p] for p in LIBHOUDINI_ARM64_RELPATHS)
+        arm32_props_ok = (
+            base_bridge_lib == "libhoudini.so"
+            and exec32_enabled
+            and ("armeabi-v7a" in base_abilist or "armeabi" in base_abilist)
+            and base_props.get("ro.dalvik.vm.isa.arm") == "x86"
+        )
+        arm64_props_ok = (
+            base_bridge_lib == "libhoudini.so"
+            and exec64_enabled
+            and ("arm64-v8a" in base_abilist)
+            and base_props.get("ro.dalvik.vm.isa.arm64") == "x86_64"
+        )
+        if base_bridge_lib and not exec32_enabled:
+            issues.append("32-bit Native Bridge exec disabled (ro.enable.native.bridge.exec!=1)")
+        if base_bridge_lib and not exec64_enabled:
+            issues.append("64-bit Native Bridge exec disabled (ro.enable.native.bridge.exec64!=1)")
+        arm32_ready = bool(
+            shared_ok
+            and arm32_files_ok
+            and arm32_props_ok
+            and mount_overlays_enabled
+            and base_prop_synced
+            and not conflicting_backends
+            and elf_validation.get("arm32_ok", elf_validation["ok"])
+            and binfmt_config.get("arm32_ok", binfmt_config["ok"])
+            and rc_validation["ok"]
+            and permission_audit["ok"]
+            and host_base_isa_ok
+        )
+        arm64_ready = bool(
+            shared_ok
+            and arm64_files_ok
+            and arm64_props_ok
+            and mount_overlays_enabled
+            and base_prop_synced
+            and not conflicting_backends
+            and elf_validation.get("arm64_ok", elf_validation["ok"])
+            and binfmt_config.get("arm64_ok", binfmt_config["ok"])
+            and rc_validation["ok"]
+            and permission_audit["ok"]
+            and host_base_isa_ok
+        )
+        installed = bool(arm32_ready and arm64_ready)
+
+    elif detected_backend == "teto":
+        supported_arm_abis = ["arm64-v8a"]
+        arm64_files_ok = all(file_presence[p] for p in TETO_ARM64_RELPATHS)
+        bad_arm32_abis = ("armeabi-v7a" in base_abilist) or ("armeabi" in base_abilist)
+        bad_stale_keys = [
+            k
+            for k in (
+                "ro.dalvik.vm.isa.arm",
+                "ro.vendor.enable.native.bridge.exec",
+                "ro.vendor.enable.native.bridge.exec64",
+                "persist.sys.nativebridge",
+                "ro.ndk_translation.version",
+                SAFE_TRANSLATOR_MODE_KEY,
+            )
+            if base_props.get(k) or cfg_props.get(k)
+        ]
+        if bad_arm32_abis:
+            issues.append("teto backend is ARM64-only; remove armeabi-v7a/armeabi from abilist")
+        if bad_stale_keys:
+            issues.append(f"teto backend has incompatible leftover props: {', '.join(bad_stale_keys)}")
+        if not _is_zero_or_false(base_props.get("ro.enable.native.bridge.exec")):
+            issues.append("teto requires ro.enable.native.bridge.exec=0")
+        if not _is_zero_or_false(base_props.get("ro.enable.native.bridge.exec64")):
+            issues.append("teto requires ro.enable.native.bridge.exec64=0")
+        if base_props.get("ro.berberis.flags") != "android-mmap-noreserve":
+            issues.append("teto requires ro.berberis.flags=android-mmap-noreserve")
+        arm64_props_ok = (
+            base_bridge_lib == "libberberis_arm64.so"
+            and ("arm64-v8a" in base_abilist)
+            and not bad_arm32_abis
+            and not bad_stale_keys
+            and _is_zero_or_false(base_props.get("ro.enable.native.bridge.exec"))
+            and _is_zero_or_false(base_props.get("ro.enable.native.bridge.exec64"))
+            and base_props.get("ro.dalvik.vm.isa.arm64") == "x86_64"
+            and base_props.get("ro.berberis.flags") == "android-mmap-noreserve"
+        )
+        arm32_ready = False  # Teto NEVER claims ARM32 support.
+        arm64_ready = bool(
+            arm64_files_ok
+            and arm64_props_ok
+            and mount_overlays_enabled
+            and base_prop_synced
+            and not conflicting_backends
+            and elf_validation["ok"]
+            and linker_config["ok"]
+            and permission_audit["ok"]
+            and host_base_isa_ok
+        )
+        installed = bool(arm64_ready)
+
+    else:
+        installed = False
+
+    expire_date_markers: list[dict[str, object]] = []
+    if detected_backend == "libhoudini" or "libhoudini" in active_backends:
+        expire_date_markers = scan_houdini_expire_markers(overlay_system)
+        for marker in expire_date_markers:
+            if marker.get("ibt_get_expire_date"):
+                warnings.append(
+                    f"Houdini payload {marker['file']} contains 'ibt_get_expire_date' / 'expire_date' "
+                    "expiry-check symbol (HPE/WSA builds may enforce time checks)."
+                )
+            elif marker.get("expire_date"):
+                warnings.append(
+                    f"Houdini payload {marker['file']} contains 'expire_date' metadata string."
+                )
+
+    if host_cpu["available"]:
+        warnings.extend(
+            _vendor_variant_warnings(detected_backend, host_cpu, variant=installed_variant)
+        )
+        if (
+            detected_backend == "libndk"
+            and arm32_ready
+            and translator_mode == "light-translate-or-interpret"
+        ):
+            warnings.append(
+                "ndk_translation.mode=light-translate-or-interpret is unrecognized by 32-bit "
+                "lib/libndk_translation.so and causes SIGABRT on ARM32 processes; use "
+                "'interpret-only' (--safe-translator-mode) for cross-bitness safe mode."
+            )
+        if (
+            host_cpu["is_amd"]
+            and detected_backend == "libndk"
+            and translator_mode != SAFE_TRANSLATOR_MODE_VALUE
+        ):
+            warnings.append(
+                "Host CPU is AuthenticAMD with legacy libndk without ndk_translation.mode=interpret-only; "
+                "switch to Apache-2.0 teto (ARM64-only) or enable --safe-translator-mode to mitigate "
+                "HeavyOptimizeRegion hangs/crashes on AMD Ryzen."
+            )
+        if (
+            host_cpu["is_amd"]
+            and detected_backend == "teto"
+            and host_cpu.get("cpu_family") is not None
+            and host_cpu["cpu_family"] < 25
+            and host_cpu.get("bmi2")
+        ):
+            warnings.append(
+                f"Pre-Zen 3 AMD CPU (cpu_family={host_cpu['cpu_family']}) has slow microcoded BMI2; "
+                "Teto/Berberis benefits from Zen 3+ (cpu_family >= 25) fast hardware BMI2."
+            )
+
+    if detected_backend in ("libndk", "libhoudini"):
+        if binfmt["filesystems_checked"] and not binfmt["registered"]:
+            warnings.append(
+                "Kernel filesystem binfmt_misc is not registered in /proc/filesystems "
+                "(preload binfmt_misc via /etc/modules-load.d/marklinux-waydroid.conf)."
+            )
+        elif binfmt["registered"] and not binfmt["mounted"]:
+            warnings.append(
+                "binfmt_misc is registered in /proc/filesystems but /proc/sys/fs/binfmt_misc is not mounted."
+            )
+
+    return {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "waydroid_dir": str(waydroid_dir),
+        "upstream_commit": PINNED_UPSTREAM_COMMIT,
+        "backend": detected_backend,
+        "active_backends": active_backends,
+        "conflicting_backends": conflicting_backends,
+        "installed_variant": installed_variant,
+        "supported_arm_abis": supported_arm_abis,
+        "license": BACKEND_LICENSES.get(detected_backend),
+        "recommended_backend": recommended_backend,
+        "selection_reason": rec_reason,
+        "arm32_fallback_backend": arm32_fallback_backend,
+        "arm32_fallback_reason": arm32_fallback_reason,
+        "compatible_backends": compatible_backends,
+        "android_version": android_version,
+        "android_sdk": merged_props.get("ro.build.version.sdk") or None,
+        "vendor_fingerprint": merged_props.get("ro.vendor.build.fingerprint") or None,
+        "compatible_with_libndk": android_version in PINNED_LIBNDK_MD5,
+        "expected_upstream_md5": PINNED_LIBNDK_MD5.get(android_version),
+        "bridge_library": bridge_lib or None,
+        "bridge_version": (
+            base_props.get("ro.ndk_translation.version") or cfg_props.get("ro.ndk_translation.version")
+        )
+        or None,
+        "berberis_flags": (base_props.get("ro.berberis.flags") or cfg_props.get("ro.berberis.flags")) or None,
+        "exec_enabled": exec_enabled,
+        "exec32_enabled": exec32_enabled,
+        "exec64_enabled": exec64_enabled,
+        "vendor_exec32_enabled": vendor_exec32_enabled,
+        "vendor_exec64_enabled": vendor_exec64_enabled,
+        "translator_mode": translator_mode or None,
+        "mount_overlays": mount_overlays_enabled,
+        "waydroid_base_prop_synced": base_prop_synced,
+        "config_drift_keys": drift_keys,
+        "houdini_conflicts": houdini_conflicts,
+        "abis": {
+            "x86_64": "x86_64" in merged_abilist,
+            "x86": "x86" in merged_abilist,
+            "arm64-v8a": "arm64-v8a" in merged_abilist,
+            "armeabi-v7a": "armeabi-v7a" in merged_abilist,
+            "armeabi": "armeabi" in merged_abilist,
+        },
+        "overlay_files": file_presence,
+        "arm32_ready": arm32_ready,
+        "arm64_ready": arm64_ready,
+        "host_cpu_vendor": host_cpu.get("vendor_id"),
+        "host_cpu_isa": host_cpu,
+        "host_cpu": host_cpu,
+        "binfmt_misc": binfmt,
+        "elf_validation": elf_validation,
+        "linker_config": linker_config,
+        "binfmt_config": binfmt_config,
+        "rc_validation": rc_validation,
+        "permission_audit": permission_audit,
+        "expire_date_markers": expire_date_markers,
+        "installed": installed,
+        "issues": issues,
+        "warnings": warnings,
+    }
+
+
+def detect_system(
+    waydroid_dir: pathlib.Path,
+    android_version_override: str | None = None,
+    *,
+    cpuinfo_path: pathlib.Path = pathlib.Path("/proc/cpuinfo"),
+    filesystems_path: pathlib.Path = pathlib.Path("/proc/filesystems"),
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+) -> dict:
+    """Comprehensive environment + Waydroid + ELF/linker/binfmt detection report."""
+    status = build_status(
+        waydroid_dir,
+        android_version_override,
+        cpuinfo_path=cpuinfo_path,
+        filesystems_path=filesystems_path,
+        binfmt_dir=binfmt_dir,
+    )
+    merged_props = read_waydroid_props(waydroid_dir)
+    _, cfg_props = read_waydroid_cfg(waydroid_dir)
+    base_props = read_prop_file(waydroid_dir / "waydroid_base.prop")
+    waydroid_prop = read_prop_file(waydroid_dir / "waydroid.prop")
+    status["waydroid_props"] = {
+        "ro.build.version.release": merged_props.get("ro.build.version.release"),
+        "ro.build.version.sdk": merged_props.get("ro.build.version.sdk"),
+        "ro.product.cpu.abilist": merged_props.get("ro.product.cpu.abilist"),
+        "ro.product.cpu.abilist32": merged_props.get("ro.product.cpu.abilist32"),
+        "ro.product.cpu.abilist64": merged_props.get("ro.product.cpu.abilist64"),
+        "ro.dalvik.vm.native.bridge": merged_props.get("ro.dalvik.vm.native.bridge"),
+        "ro.vendor.build.fingerprint": merged_props.get("ro.vendor.build.fingerprint"),
+    }
+    status["files_present"] = {
+        "waydroid.cfg": (waydroid_dir / "waydroid.cfg").is_file(),
+        "waydroid_base.prop": (waydroid_dir / "waydroid_base.prop").is_file(),
+        "waydroid.prop": (waydroid_dir / "waydroid.prop").is_file(),
+        "cfg_props_count": len(cfg_props),
+        "base_prop_count": len(base_props),
+        "waydroid_prop_count": len(waydroid_prop),
+    }
+    status["digitalis_note"] = DIGITALIS_COMPAT_NOTE
+    return status
+
+
+def _looks_like_backend_root(candidate: pathlib.Path, backend: str | None = None) -> bool:
+    markers_by_backend = {
+        "libndk": ("lib/libndk_translation.so", "lib64/libndk_translation.so"),
+        "libhoudini": ("lib/libhoudini.so", "lib64/libhoudini.so"),
+        "teto": ("lib64/libberberis_arm64.so", "lib64/libberberis_arm64_real.so"),
+    }
+    if backend and backend in markers_by_backend:
+        rels = markers_by_backend[backend]
+    else:
+        rels = tuple(r for vals in markers_by_backend.values() for r in vals)
+    for rel in rels:
+        p = candidate / rel
+        if p.exists() or p.is_symlink():
+            return True
+    return False
+
+
+def _looks_like_libndk_root(candidate: pathlib.Path) -> bool:
+    return _looks_like_backend_root(candidate, "libndk")
+
+
+def _find_payload_root(dest_root: pathlib.Path, backend: str | None = None) -> pathlib.Path:
+    # 1. Prefer `prebuilts/` or `system/` containing expected backend marker libraries.
+    prebuilts_dirs = [p for p in sorted(dest_root.rglob("prebuilts")) if p.is_dir() and not p.is_symlink()]
+    system_dirs = [p for p in sorted(dest_root.rglob("system")) if p.is_dir() and not p.is_symlink()]
+
+    for cand in prebuilts_dirs:
+        if _looks_like_backend_root(cand, backend):
+            return cand
+    for cand in system_dirs:
+        if _looks_like_backend_root(cand, backend):
+            return cand
+
+    # 2. Check archive extraction root directly.
+    if _looks_like_backend_root(dest_root, backend):
+        return dest_root
+
+    # 3. Check any nested directory directly containing backend marker library.
+    marker_names = {
+        "libndk": ("libndk_translation.so",),
+        "libhoudini": ("libhoudini.so",),
+        "teto": ("libberberis_arm64.so", "libberberis_arm64_real.so"),
+    }.get(backend or "", ("libndk_translation.so", "libhoudini.so", "libberberis_arm64.so"))
+    for name in marker_names:
+        for match in sorted(dest_root.rglob(name)):
+            parent_dir = match.parent.parent
+            if parent_dir.is_dir() and _looks_like_backend_root(parent_dir, backend):
+                return parent_dir
+
+    if prebuilts_dirs:
+        return prebuilts_dirs[0]
+    if system_dirs:
+        return system_dirs[0]
+
+    raise ValueError(
+        f"Archive does not contain a recognized {backend or 'native bridge'} payload root "
+        "(prebuilts/, system/, or root with expected bridge shared library)."
+    )
+
+
+def _infer_backend_from_zip(zip_path: pathlib.Path) -> str:
+    members = validate_zip_members(zip_path)
+    names = [m.filename for m in members]
+    has_libndk = any("libndk_translation.so" in n for n in names)
+    has_houdini = any("libhoudini.so" in n for n in names)
+    has_teto = any("libberberis_arm64.so" in n for n in names)
+    detected = [
+        b
+        for b, present in (("libndk", has_libndk), ("libhoudini", has_houdini), ("teto", has_teto))
+        if present
+    ]
+    if len(detected) == 1:
+        return detected[0]
+    if len(detected) > 1:
+        raise ValueError(f"Archive contains markers for multiple competing backends: {', '.join(detected)}")
+    raise ValueError("Unable to auto-detect native bridge backend from archive entries; specify --backend")
+
+
+def _is_exec_relpath(rel: pathlib.PurePath) -> bool:
+    parts = rel.parts
+    if not parts:
+        return False
+    if "bin" in parts:
+        return True
+    if len(parts) >= 2 and parts[0] == "etc" and parts[1].startswith("resetprop"):
+        return True
+    return False
+
+
+def _is_bin_relpath(rel: pathlib.PurePath) -> bool:
+    return bool(rel.parts) and rel.parts[0] == "bin"
+
+
+def _refuse_symlink_components(
+    base: pathlib.Path,
+    target: pathlib.Path,
+    *,
+    leaf_must_be_dir: bool = True,
+) -> None:
+    """Refuse symlinks on `base` and every existing path component between `base` and `target`."""
+    if os.path.islink(base):
+        raise ValueError(f"Refusing symlink directory: {base}")
+    if os.path.lexists(base):
+        st_base = os.lstat(base)
+        if not stat.S_ISDIR(st_base.st_mode):
+            raise ValueError(f"Expected directory, found non-directory: {base}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f"Path {target} escapes base directory {base}") from exc
+
+    cur = base
+    parts = rel.parts
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"Refusing symlink path component: {cur}")
+            is_last = idx == len(parts) - 1
+            if (not is_last or leaf_must_be_dir) and not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Expected directory, found non-directory: {cur}")
+
+
+def _ensure_dir_perms(
+    path: pathlib.Path,
+    *,
+    gid: int = 0,
+    root: pathlib.Path | None = None,
+) -> None:
+    if root is not None:
+        _refuse_symlink_components(root, path, leaf_must_be_dir=True)
+        cur = root
+        if not os.path.lexists(cur):
+            cur.mkdir(parents=False, exist_ok=True)
+        for part in path.relative_to(root).parts:
+            cur = cur / part
+            if os.path.islink(cur):
+                raise ValueError(f"Refusing symlink directory: {cur}")
+            if not os.path.lexists(cur):
+                cur.mkdir(exist_ok=False)
+    else:
+        for anc in reversed((path, *path.parents)):
+            if os.path.islink(anc):
+                raise ValueError(f"Refusing symlink ancestor directory: {anc}")
+        if os.path.lexists(path):
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Refusing symlink or non-directory: {path}")
+        else:
+            path.mkdir(parents=True, exist_ok=True)
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), dir_flags)
+    except OSError as exc:
+        raise ValueError(f"Refusing symlink or non-directory: {path}") from exc
+    try:
+        os.fchmod(fd, 0o755)
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, gid)
+    finally:
+        os.close(fd)
+
+
+def _ensure_overlay_parent_dirs(
+    overlay_system: pathlib.Path,
+    rel_parent: pathlib.PurePath,
+    *,
+    waydroid_dir: pathlib.Path | None = None,
+) -> None:
+    check_root = waydroid_dir if waydroid_dir is not None else overlay_system
+    _refuse_symlink_components(check_root, overlay_system, leaf_must_be_dir=True)
+    cur = overlay_system
+    for idx, part in enumerate(rel_parent.parts):
+        cur = cur / part
+        gid = ANDROID_SHELL_GID if (idx == 0 and part == "bin") or (rel_parent.parts[0] == "bin") else 0
+        _ensure_dir_perms(cur, gid=gid, root=check_root)
+
+
+def _atomic_copy_regular_file(
+    src: pathlib.Path,
+    dst: pathlib.Path,
+    mode: int,
+    *,
+    gid: int = 0,
+    root: pathlib.Path | None = None,
+) -> None:
+    if root is not None:
+        _refuse_symlink_components(root, dst.parent, leaf_must_be_dir=True)
+    elif os.path.islink(dst.parent):
+        raise ValueError(f"Refusing symlink parent directory: {dst.parent}")
+
+    tmp_path = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{time.monotonic_ns()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(tmp_path), flags, mode)
+    try:
+        with src.open("rb") as src_fh, os.fdopen(fd, "wb") as out_fh:
+            shutil.copyfileobj(src_fh, out_fh, length=1024 * 1024)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        # chmod/chown on opened or O_NOFOLLOW fd so symlinks are never followed
+        chk_fd = os.open(str(tmp_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fchmod(chk_fd, mode)
+            if os.geteuid() == 0:
+                os.fchown(chk_fd, 0, gid)
+        finally:
+            os.close(chk_fd)
+        if os.path.lexists(dst) and os.path.isdir(dst) and not os.path.islink(dst):
+            shutil.rmtree(dst)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _safe_extract_prebuilts(
+    zip_path: pathlib.Path, dest_root: pathlib.Path, backend: str | None = None
+) -> pathlib.Path:
+    members = validate_zip_members(zip_path)
+    dest_resolved = dest_root.resolve()
+    deferred_symlinks: list[tuple[str, bytes]] = []
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in members:
+            if _is_zip_symlink(info):
+                deferred_symlinks.append((info.filename, zf.read(info)))
+                continue
+            target = (dest_root / info.filename).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise ValueError(f"ZIP-slip blocked for member: {info.filename}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                os.chmod(target, 0o755)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target.open("wb") as out:
+                    shutil.copyfileobj(src, out, length=1024 * 1024)
+                os.chmod(target, 0o755 if _is_exec_relpath(pathlib.PurePosixPath(info.filename)) else 0o644)
+
+    payload_root = _find_payload_root(dest_root, backend)
+    payload_resolved = payload_root.resolve()
+    payload_rel_prefix = payload_root.relative_to(dest_root).as_posix()
+    if payload_rel_prefix == ".":
+        payload_rel_prefix = ""
+
+    created_symlinks: list[pathlib.Path] = []
+    for entry_name, raw_target in deferred_symlinks:
+        entry_clean = entry_name.rstrip("/")
+        if payload_rel_prefix:
+            if not entry_clean.startswith(payload_rel_prefix + "/"):
+                continue
+            rel_in_payload = entry_clean[len(payload_rel_prefix) + 1 :]
+        else:
+            rel_in_payload = entry_clean
+
+        link_target = _validate_relative_symlink_target(rel_in_payload, raw_target, "payload root")
+        link_path = payload_root / rel_in_payload
+        link_path.parent.mkdir(parents=True, exist_ok=True)
+        if os.path.lexists(link_path):
+            link_path.unlink()
+        os.symlink(link_target, link_path)
+        created_symlinks.append(link_path)
+
+    # Guard against chained symlinks escaping payload_root.
+    for link_path in created_symlinks:
+        real_target = pathlib.Path(os.path.realpath(link_path))
+        if real_target != payload_resolved and not str(real_target).startswith(str(payload_resolved) + os.sep):
+            raise ValueError(f"Chained symlink escapes payload root: {link_path.relative_to(payload_root)}")
+
+    return payload_root
+
+
+def _validate_rel_posix(rel: str, label: str = "path") -> tuple[str, ...]:
+    if not isinstance(rel, str) or not rel or "\x00" in rel or rel.startswith("/") or "\\" in rel:
+        raise ValueError(f"Unsafe {label}: {rel!r}")
+    parts = pathlib.PurePosixPath(rel).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Path traversal in {label}: {rel!r}")
+    return parts
+
+
+def _collect_existing_bridge_relpaths(
+    overlay_system: pathlib.Path,
+    backends: tuple[str, ...] = BACKENDS,
+    *,
+    exclude_owned_by: str | None = None,
+) -> list[str]:
+    if not overlay_system.is_dir():
+        return []
+    keep_paths: set[str] = set()
+    keep_globs: tuple[str, ...] = ()
+    if exclude_owned_by and exclude_owned_by in BACKENDS:
+        keep_paths = set(BACKEND_OWNED_PATHS[exclude_owned_by])
+        keep_globs = BACKEND_OWNED_GLOBS[exclude_owned_by]
+
+    def _is_kept(rel: str) -> bool:
+        if not keep_paths and not keep_globs:
+            return False
+        for kp in keep_paths:
+            if rel == kp or rel.startswith(kp + "/"):
+                return True
+        for pattern in keep_globs:
+            for match in overlay_system.glob(pattern):
+                if match.relative_to(overlay_system).as_posix() == rel:
+                    return True
+        return False
+
+    rels: set[str] = set()
+    for backend in backends:
+        for rel in BACKEND_OWNED_PATHS[backend]:
+            p = overlay_system / rel
+            if p.is_symlink() or p.is_file():
+                if not _is_kept(rel):
+                    rels.add(rel)
+            elif p.is_dir():
+                for child in sorted(p.rglob("*")):
+                    if child.is_symlink() or child.is_file():
+                        crel = child.relative_to(overlay_system).as_posix()
+                        if not _is_kept(crel):
+                            rels.add(crel)
+        for pattern in BACKEND_OWNED_GLOBS[backend]:
+            for match in sorted(overlay_system.glob(pattern)):
+                if match.is_symlink() or match.is_file():
+                    mrel = match.relative_to(overlay_system).as_posix()
+                    if not _is_kept(mrel):
+                        rels.add(mrel)
+    return sorted(rels)
+
+
+def _read_installed_files_manifest(backup_dir: pathlib.Path | None) -> list[str]:
+    if backup_dir is None:
+        return []
+    rec = backup_dir / "installed_files.json"
+    if not os.path.lexists(rec):
+        return []
+    _refuse_symlink(rec, "installed_files.json")
+    if not rec.is_file():
+        return []
+    try:
+        data = json.loads(rec.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    raw_files = data.get("files", [])
+    if not isinstance(raw_files, list):
+        return []
+    out: list[str] = []
+    for item in raw_files:
+        if isinstance(item, str) and item:
+            _validate_rel_posix(item, "installed_files.json")
+            out.append(item)
+    return out
+
+
+def _backup_waydroid_state(waydroid_dir: pathlib.Path, backup_dir: pathlib.Path) -> None:
+    if waydroid_dir.is_symlink():
+        raise ValueError(f"Refusing symlink waydroid_dir: {waydroid_dir}")
+    if backup_dir.is_symlink():
+        raise ValueError(f"Refusing symlink backup_dir: {backup_dir}")
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg = waydroid_dir / "waydroid.cfg"
+    if os.path.lexists(cfg):
+        _refuse_symlink(cfg, "waydroid.cfg")
+    cfg_existed = cfg.is_file()
+    cfg_bak = backup_dir / "waydroid.cfg.bak"
+    if cfg_existed:
+        _atomic_copy_regular_file(cfg, cfg_bak, 0o644)
+    elif cfg_bak.exists():
+        cfg_bak.unlink()
+
+    base_prop = waydroid_dir / "waydroid_base.prop"
+    if os.path.lexists(base_prop):
+        _refuse_symlink(base_prop, "waydroid_base.prop")
+    base_prop_existed = base_prop.is_file()
+    base_prop_bak = backup_dir / "waydroid_base.prop.bak"
+    if base_prop_existed:
+        _atomic_copy_regular_file(base_prop, base_prop_bak, 0o644)
+    elif base_prop_bak.exists():
+        base_prop_bak.unlink()
+
+    waydroid_prop = waydroid_dir / "waydroid.prop"
+    if os.path.lexists(waydroid_prop):
+        _refuse_symlink(waydroid_prop, "waydroid.prop")
+    waydroid_prop_existed = waydroid_prop.is_file()
+    waydroid_prop_bak = backup_dir / "waydroid.prop.bak"
+    if waydroid_prop_existed:
+        _atomic_copy_regular_file(waydroid_prop, waydroid_prop_bak, 0o644)
+    elif waydroid_prop_bak.exists():
+        waydroid_prop_bak.unlink()
+
+    overlay_system = waydroid_dir / "overlay" / "system"
+    if os.path.lexists(waydroid_dir / "overlay"):
+        _refuse_symlink_components(waydroid_dir, waydroid_dir / "overlay", leaf_must_be_dir=True)
+    if os.path.lexists(overlay_system):
+        _refuse_symlink_components(waydroid_dir, overlay_system, leaf_must_be_dir=True)
+
+    overlay_backup_dir = backup_dir / "overlay_backup"
+    if overlay_backup_dir.is_symlink():
+        raise ValueError(f"Refusing symlink overlay_backup_dir: {overlay_backup_dir}")
+
+    # Build new backup into a sibling temp directory and atomically swap into
+    # overlay_backup ONLY after all copies succeed (never rmtree existing backup first).
+    staging_backup = backup_dir / f"overlay_backup.new.{os.getpid()}.{time.monotonic_ns()}"
+    staging_backup.mkdir(parents=False, exist_ok=False)
+    old_backup: pathlib.Path | None = None
+    backed_files: list[dict[str, object]] = []
+    try:
+        existing_rels_set = set(_collect_existing_bridge_relpaths(overlay_system, BACKENDS))
+        for dyn_rel in _read_installed_files_manifest(backup_dir):
+            if overlay_system.is_dir():
+                cand = overlay_system.joinpath(*_validate_rel_posix(dyn_rel, "overlay backup"))
+                if cand.is_symlink() or cand.is_file():
+                    existing_rels_set.add(dyn_rel)
+        existing_rels = sorted(existing_rels_set)
+
+        for rel in existing_rels:
+            parts = _validate_rel_posix(rel, "overlay backup")
+            src = overlay_system.joinpath(*parts)
+            _refuse_symlink_components(overlay_system, src.parent, leaf_must_be_dir=True)
+            if src.is_symlink():
+                target = os.readlink(src)
+                _validate_relative_symlink_target(rel, target.encode("utf-8"), "overlay root")
+                backed_files.append({"rel": rel, "type": "symlink", "target": target})
+            elif src.is_file():
+                dst = staging_backup.joinpath(*parts)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(src, dst)
+                mode = stat.S_IMODE(src.stat().st_mode) or (
+                    0o755 if _is_exec_relpath(pathlib.PurePosixPath(rel)) else 0o644
+                )
+                os.chmod(dst, mode)
+                backed_files.append({"rel": rel, "type": "file", "mode": mode})
+
+        if overlay_backup_dir.exists():
+            old_backup = backup_dir / f"overlay_backup.old.{os.getpid()}.{time.monotonic_ns()}"
+            os.rename(overlay_backup_dir, old_backup)
+        try:
+            os.rename(staging_backup, overlay_backup_dir)
+        except BaseException:
+            if old_backup is not None and old_backup.exists() and not overlay_backup_dir.exists():
+                try:
+                    os.rename(old_backup, overlay_backup_dir)
+                except OSError:
+                    pass
+            raise
+
+        _atomic_write_text(
+            backup_dir / "overlay_backup_manifest.json",
+            json.dumps({"entries": backed_files}, indent=2) + "\n",
+            0o644,
+        )
+    except BaseException:
+        if staging_backup.exists():
+            shutil.rmtree(staging_backup, ignore_errors=True)
+        raise
+    finally:
+        if old_backup is not None and old_backup.exists():
+            shutil.rmtree(old_backup, ignore_errors=True)
+
+    manifest: list[str] = []
+    if overlay_system.is_dir():
+        for rel in LIBNDK_REQUIRED_RELPATHS:
+            if (overlay_system / rel).exists():
+                manifest.append(rel)
+    _atomic_write_text(
+        backup_dir / "installed_manifest.json",
+        json.dumps(
+            {
+                "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "preexisting": manifest,
+                "previous_backends": sorted(detect_overlay_backends(overlay_system).keys()),
+                "waydroid_cfg_existed": cfg_existed,
+                "waydroid_base_prop_existed": base_prop_existed,
+                "waydroid_prop_existed": waydroid_prop_existed,
+            },
+            indent=2,
+        )
+        + "\n",
+        0o644,
+    )
+
+
+def _prune_empty_bridge_dirs(
+    overlay_system: pathlib.Path,
+    *,
+    extra_rels: list[str] | None = None,
+) -> None:
+    candidate_dirs: list[str] = [
+        "bin/arm",
+        "bin/arm64",
+        "bin",
+        "lib/arm",
+        "lib",
+        "lib64/arm64",
+        "lib64",
+        "etc/binfmt_misc",
+        "etc/init",
+        "etc",
+    ]
+    if extra_rels:
+        dyn_dirs: set[str] = set()
+        for rel in extra_rels:
+            parent = pathlib.PurePosixPath(rel).parent
+            while parent != pathlib.PurePosixPath(".") and str(parent) not in ("", "/"):
+                dyn_dirs.add(parent.as_posix())
+                parent = parent.parent
+        # Prune deepest dynamic directories first before fixed bridge dirs
+        for rel_dir in sorted(dyn_dirs, key=lambda s: s.count("/"), reverse=True):
+            if rel_dir not in candidate_dirs:
+                candidate_dirs.insert(0, rel_dir)
+
+    for rel_dir in candidate_dirs:
+        d = overlay_system / rel_dir
+        if d.is_dir() and not d.is_symlink():
+            try:
+                if not any(d.iterdir()):
+                    d.rmdir()
+            except OSError:
+                pass
+
+
+def _remove_backend_overlay_files(
+    overlay_system: pathlib.Path,
+    backends: tuple[str, ...],
+    *,
+    exclude_owned_by: str | None = None,
+    backup_dir: pathlib.Path | None = None,
+) -> list[str]:
+    if not overlay_system.is_dir():
+        return []
+    overlay_resolved = overlay_system.resolve()
+    rels_to_remove = set(
+        _collect_existing_bridge_relpaths(
+            overlay_system, backends, exclude_owned_by=exclude_owned_by
+        )
+    )
+    if backup_dir is not None and exclude_owned_by is None:
+        for dyn_rel in _read_installed_files_manifest(backup_dir):
+            rels_to_remove.add(dyn_rel)
+
+    removed: list[str] = []
+    for rel in sorted(rels_to_remove):
+        parts = _validate_rel_posix(rel, "overlay cleanup")
+        cur = overlay_system
+        skip_symlink_parent = False
+        for parent_part in parts[:-1]:
+            cur = cur / parent_part
+            if cur.is_symlink():
+                skip_symlink_parent = True
+                break
+        if skip_symlink_parent:
+            raise ValueError(f"Refusing to traverse symlink parent during cleanup: {cur}")
+        p = overlay_system.joinpath(*parts)
+        parent_res = p.parent.resolve()
+        if parent_res != overlay_resolved and not str(parent_res).startswith(str(overlay_resolved) + os.sep):
+            raise ValueError(f"Cleanup target escapes overlay/system: {rel!r}")
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+            removed.append(rel)
+    _prune_empty_bridge_dirs(overlay_system, extra_rels=removed)
+    return removed
+
+
+def _update_waydroid_cfg(
+    waydroid_dir: pathlib.Path,
+    props_to_set: dict[str, str],
+    *,
+    remove_keys: set[str] | None = None,
+    ensure_mount_overlays: bool = True,
+) -> None:
+    cfg_path = waydroid_dir / "waydroid.cfg"
+    _refuse_symlink(cfg_path, "waydroid.cfg")
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str  # type: ignore[assignment]
+    if cfg_path.is_file():
+        cfg.read(cfg_path, encoding="utf-8")
+    if ensure_mount_overlays:
+        if not cfg.has_section("waydroid"):
+            cfg.add_section("waydroid")
+        cfg.set("waydroid", "mount_overlays", "True")
+    if not cfg.has_section("properties"):
+        cfg.add_section("properties")
+    for k, v in props_to_set.items():
+        cfg.set("properties", k, v)
+    if remove_keys:
+        for rk in remove_keys:
+            cfg.remove_option("properties", rk)
+    buf = io.StringIO()
+    cfg.write(buf)
+    _atomic_write_text(cfg_path, buf.getvalue(), 0o644)
+
+
+def _update_prop_file(
+    prop_path: pathlib.Path,
+    props_to_set: dict[str, str],
+    *,
+    remove_keys: set[str] | None = None,
+    create_if_missing: bool = True,
+) -> None:
+    if not prop_path.is_file() and not create_if_missing:
+        return
+    _refuse_symlink(prop_path, prop_path.name)
+    existing_lines = (
+        prop_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if prop_path.is_file()
+        else []
+    )
+    remove_set = remove_keys or set()
+    out_lines: list[str] = []
+    seen_keys: set[str] = set()
+    for line in existing_lines:
+        stripped = line.strip()
+        if "=" in stripped and not stripped.startswith("#"):
+            key = stripped.split("=", 1)[0].strip()
+            if key in remove_set:
+                continue
+            if key in props_to_set:
+                if key not in seen_keys:
+                    out_lines.append(f"{key}={props_to_set[key]}")
+                    seen_keys.add(key)
+                continue
+        out_lines.append(line)
+    for k, v in props_to_set.items():
+        if k not in seen_keys:
+            out_lines.append(f"{k}={v}")
+    content = ("\n".join(out_lines) + "\n") if out_lines else ""
+    _atomic_write_text(prop_path, content, 0o644)
+
+
+def _update_waydroid_base_prop(
+    waydroid_dir: pathlib.Path,
+    props_to_set: dict[str, str],
+    *,
+    remove_keys: set[str] | None = None,
+) -> None:
+    _update_prop_file(
+        waydroid_dir / "waydroid_base.prop",
+        props_to_set,
+        remove_keys=remove_keys,
+        create_if_missing=True,
+    )
+
+
+def _maybe_run_waydroid_upgrade(
+    waydroid_dir: pathlib.Path,
+    run_upgrade: bool,
+    waydroid_bin: str | None = None,
+) -> dict:
+    if not run_upgrade:
+        return {"attempted": False, "ok": True, "reason": "skipped_by_no_upgrade"}
+    default_wd = pathlib.Path("/var/lib/waydroid").resolve()
+    if waydroid_bin is None and waydroid_dir.resolve() != default_wd:
+        return {"attempted": False, "ok": True, "reason": "non_default_waydroid_dir"}
+    exe = waydroid_bin or shutil.which("waydroid")
+    if not exe:
+        return {"attempted": False, "ok": True, "reason": "waydroid_not_found"}
+    try:
+        proc = subprocess.run(
+            [exe, "upgrade", "-o"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60.0,
+            check=False,
+        )
+        return {
+            "attempted": True,
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stderr": proc.stderr.strip()[:500],
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "attempted": True,
+            "ok": False,
+            "returncode": -1,
+            "stderr": str(exc)[:500],
+        }
+
+
+def _maybe_restart_waydroid_service(
+    waydroid_dir: pathlib.Path,
+    restart_service: bool,
+    systemctl_bin: str | None = None,
+) -> dict:
+    if not restart_service:
+        return {"attempted": False, "ok": True, "reason": "not_requested"}
+    default_wd = pathlib.Path("/var/lib/waydroid").resolve()
+    if systemctl_bin is None and waydroid_dir.resolve() != default_wd:
+        return {"attempted": False, "ok": True, "reason": "non_default_waydroid_dir"}
+    exe = systemctl_bin or shutil.which("systemctl")
+    if not exe:
+        return {"attempted": False, "ok": False, "reason": "systemctl_not_found"}
+    try:
+        proc = subprocess.run(
+            [exe, "restart", "waydroid-container.service"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30.0,
+            check=False,
+        )
+        return {
+            "attempted": True,
+            "ok": proc.returncode == 0,
+            "returncode": proc.returncode,
+            "stderr": proc.stderr.strip()[:500],
+        }
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {
+            "attempted": True,
+            "ok": False,
+            "returncode": -1,
+            "stderr": str(exc)[:500],
+        }
+
+
+def _fix_overlay_rc_and_perms(overlay_system: pathlib.Path) -> dict[str, bool]:
+    fixed_resetprop = False
+    fixed_houdini = False
+    if os.path.lexists(overlay_system / "etc"):
+        _refuse_symlink_components(overlay_system, overlay_system / "etc", leaf_must_be_dir=True)
+    if os.path.lexists(overlay_system / "etc/init"):
+        _refuse_symlink_components(overlay_system, overlay_system / "etc/init", leaf_must_be_dir=True)
+
+    resetprop_rc = overlay_system / "etc/init/resetprop.rc"
+    if resetprop_rc.is_file() and not resetprop_rc.is_symlink():
+        rc_text = resetprop_rc.read_text(encoding="utf-8", errors="replace")
+        fixed_rc = rc_text.replace("/system/bin/resetprop.sh", "/system/etc/resetprop.sh")
+        if not fixed_rc.endswith("\n"):
+            fixed_rc += "\n"
+        if fixed_rc != rc_text:
+            fixed_resetprop = True
+        _atomic_write_text(resetprop_rc, fixed_rc, 0o644)
+
+    resetprop_sh = overlay_system / "etc/resetprop.sh"
+    if os.path.lexists(resetprop_sh):
+        _refuse_symlink(resetprop_sh, "etc/resetprop.sh")
+        fd = os.open(str(resetprop_sh), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            os.fchmod(fd, 0o755)
+            if os.geteuid() == 0:
+                os.fchown(fd, 0, 0)
+        finally:
+            os.close(fd)
+
+    houdini_rc = overlay_system / "etc/init/houdini.rc"
+    if houdini_rc.is_file() and not houdini_rc.is_symlink():
+        h_text = houdini_rc.read_text(encoding="utf-8", errors="replace")
+        fixed_h = h_text.replace("/vendor/etc/binfmt_misc/", "/system/etc/binfmt_misc/")
+        if not fixed_h.endswith("\n"):
+            fixed_h += "\n"
+        if fixed_h != h_text:
+            fixed_houdini = True
+        _atomic_write_text(houdini_rc, fixed_h, 0o644)
+
+    return {"resetprop_rc_fixed": fixed_resetprop, "houdini_rc_fixed": fixed_houdini}
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects to any non-HTTPS URL (prevents HTTPS->HTTP downgrade)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme.lower() != "https" or not parsed.netloc:
+            raise ValueError(f"Refusing redirect to non-HTTPS URL: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _stage_local_zip(zip_path: pathlib.Path, staged_dst: pathlib.Path) -> pathlib.Path:
+    """Copy local zip archive via O_NOFOLLOW into root-owned staging dir before hashing/extracting."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(zip_path), flags)
+    except OSError as exc:
+        raise ValueError(f"Unable to safely open archive (refusing symlinks): {zip_path} ({exc})") from exc
+    total = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Archive is not a regular file: {zip_path}")
+        if st.st_size <= 0 or st.st_size > MAX_ARCHIVE_BYTES:
+            raise ValueError(f"Archive size out of bounds: {st.st_size} bytes")
+        dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        out_fd = os.open(str(staged_dst), dst_flags, 0o600)
+        try:
+            with os.fdopen(fd, "rb") as src_fh, os.fdopen(out_fd, "wb") as out_fh:
+                fd = -1
+                out_fd = -1
+                while True:
+                    chunk = src_fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_ARCHIVE_BYTES:
+                        raise ValueError(f"Archive exceeds safety limit ({MAX_ARCHIVE_BYTES} bytes)")
+                    out_fh.write(chunk)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
+        finally:
+            if out_fd >= 0:
+                os.close(out_fd)
+    except BaseException:
+        try:
+            staged_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if total <= 0:
+        staged_dst.unlink(missing_ok=True)
+        raise ValueError(f"Archive is empty: {zip_path}")
+    os.chmod(staged_dst, 0o600)
+    if os.geteuid() == 0:
+        os.chown(staged_dst, 0, 0)
+    return staged_dst
+
+
+def _verify_archive_digests(
+    zip_path: pathlib.Path,
+    backend: str,
+    android_version: str,
+    expected_sha256: str | None,
+    allow_custom_hash: bool,
+) -> tuple[str, str, str | None]:
+    expected_clean: str | None = None
+    if expected_sha256 is not None:
+        expected_clean = expected_sha256.strip().lower()
+        if not SHA256_HEX_RE.fullmatch(expected_clean):
+            raise ValueError(
+                f"Invalid --expected-sha256 format (must be 64 hex characters): {expected_sha256!r}"
+            )
+    if allow_custom_hash and expected_clean is None:
+        raise ValueError(
+            "--allow-custom-hash requires a valid 64-character hex --expected-sha256 digest"
+        )
+
+    md5_hex, sha_hex = compute_digests(zip_path)
+    if expected_clean is not None and not hmac.compare_digest(sha_hex.lower(), expected_clean):
+        raise ValueError(f"SHA-256 mismatch: expected {expected_sha256}, got {sha_hex}")
+
+    pinned_entries = PINNED_ARCHIVES.get(backend, {}).get(android_version, [])
+    if not allow_custom_hash:
+        if not pinned_entries:
+            supported = ", ".join(sorted(PINNED_ARCHIVES.get(backend, {}).keys())) or "none"
+            raise ValueError(
+                f"Unsupported Android version '{android_version}' for backend '{backend}' "
+                f"(supported: {supported})"
+            )
+        matched_variant: str | None = None
+        for entry in pinned_entries:
+            exp_md5 = entry.get("md5")
+            exp_sha = entry.get("sha256")
+            md5_ok = (exp_md5 is None) or hmac.compare_digest(md5_hex.lower(), exp_md5.lower())
+            sha_ok = (exp_sha is None) or hmac.compare_digest(sha_hex.lower(), exp_sha.lower())
+            if md5_ok and sha_ok:
+                matched_variant = str(entry.get("variant") or "")
+                break
+        if matched_variant is None:
+            if backend == "libndk":
+                want_md5 = PINNED_LIBNDK_MD5[android_version]
+                raise ValueError(
+                    f"Upstream MD5 mismatch for Android {android_version} libndk: expected {want_md5}, got {md5_hex}"
+                )
+            expected_desc = "; ".join(
+                f"{e.get('variant')}(md5={e.get('md5')}, sha256={e.get('sha256')})"
+                for e in pinned_entries
+            )
+            raise ValueError(
+                f"Archive digest mismatch for Android {android_version} {backend}: "
+                f"expected one of [{expected_desc}], got md5={md5_hex}, sha256={sha_hex}"
+            )
+        return md5_hex, sha_hex, matched_variant
+
+    return md5_hex, sha_hex, "custom"
+
+
+def _download_pinned_archive(
+    backend: str,
+    android_version: str,
+    dest_path: pathlib.Path,
+    *,
+    opener=None,
+) -> tuple[pathlib.Path, str]:
+    entries = PINNED_ARCHIVES.get(backend, {}).get(android_version, [])
+    if not entries:
+        supported = ", ".join(sorted(PINNED_ARCHIVES.get(backend, {}).keys())) or "none"
+        raise ValueError(
+            f"No pinned upstream download URL for backend '{backend}' Android '{android_version}' "
+            f"(supported: {supported})"
+        )
+    chosen = entries[0]
+    url = str(chosen["url"])
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Refusing non-HTTPS pinned download URL: {url!r}")
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "mark-arm-bridge/2.0"})
+    if opener is not None:
+        open_fn = opener
+    else:
+        https_opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+        open_fn = https_opener.open
+    total = 0
+    tmp_dl = dest_path.with_name(f".{dest_path.name}.dl.{os.getpid()}.{time.monotonic_ns()}")
+    try:
+        with open_fn(req, timeout=120.0) as resp, tmp_dl.open("wb") as out:
+            if hasattr(resp, "geturl"):
+                final_url = resp.geturl()
+                if final_url:
+                    final_parsed = urllib.parse.urlparse(final_url)
+                    if final_parsed.scheme.lower() != "https":
+                        raise ValueError(
+                            f"Refusing non-HTTPS final download URL after redirect: {final_url!r}"
+                        )
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_ARCHIVE_BYTES:
+                    raise ValueError(f"Downloaded archive exceeds safety limit ({MAX_ARCHIVE_BYTES} bytes)")
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        if total == 0:
+            raise ValueError(f"Downloaded archive from {url} is empty")
+        os.replace(tmp_dl, dest_path)
+    except BaseException:
+        try:
+            tmp_dl.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return dest_path, str(chosen.get("variant") or backend)
+
+
+def set_translator_mode(
+    waydroid_dir: pathlib.Path,
+    mode: str,
+    *,
+    run_upgrade: bool = True,
+    waydroid_bin: str | None = None,
+) -> dict:
+    if mode not in VALID_TRANSLATOR_MODES:
+        raise ValueError(
+            f"Unsupported translator mode {mode!r}; expected one of {', '.join(VALID_TRANSLATOR_MODES)}"
+        )
+    if mode == "default":
+        _update_waydroid_cfg(
+            waydroid_dir,
+            {},
+            remove_keys={SAFE_TRANSLATOR_MODE_KEY},
+            ensure_mount_overlays=False,
+        )
+        _update_waydroid_base_prop(
+            waydroid_dir,
+            {},
+            remove_keys={SAFE_TRANSLATOR_MODE_KEY},
+        )
+        _update_prop_file(
+            waydroid_dir / "waydroid.prop",
+            {},
+            remove_keys={SAFE_TRANSLATOR_MODE_KEY},
+            create_if_missing=False,
+        )
+    else:
+        _update_waydroid_cfg(
+            waydroid_dir,
+            {SAFE_TRANSLATOR_MODE_KEY: mode},
+            ensure_mount_overlays=False,
+        )
+        _update_waydroid_base_prop(
+            waydroid_dir,
+            {SAFE_TRANSLATOR_MODE_KEY: mode},
+        )
+        _update_prop_file(
+            waydroid_dir / "waydroid.prop",
+            {SAFE_TRANSLATOR_MODE_KEY: mode},
+            create_if_missing=False,
+        )
+    upgrade = _maybe_run_waydroid_upgrade(waydroid_dir, run_upgrade, waydroid_bin)
+    return {"status": "UPDATED", "translator_mode": None if mode == "default" else mode, "upgrade": upgrade}
+
+
+def _backend_props_and_removals(backend: str, safe_translator_mode: bool) -> tuple[dict[str, str], set[str]]:
+    if backend == "libndk":
+        props = dict(LIBNDK_PROPS)
+        removals = set(BACKEND_REMOVED_PROP_KEYS["libndk"])
+        if safe_translator_mode:
+            props[SAFE_TRANSLATOR_MODE_KEY] = SAFE_TRANSLATOR_MODE_VALUE
+        else:
+            removals.add(SAFE_TRANSLATOR_MODE_KEY)
+        return props, removals
+    if backend == "libhoudini":
+        return dict(LIBHOUDINI_PROPS), set(BACKEND_REMOVED_PROP_KEYS["libhoudini"])
+    if backend == "teto":
+        return dict(TETO_PROPS), set(BACKEND_REMOVED_PROP_KEYS["teto"])
+    raise ValueError(f"Unsupported backend {backend!r}")
+
+
+def install_backend(
+    waydroid_dir: pathlib.Path,
+    zip_path: pathlib.Path | None,
+    *,
+    backend: str = "auto",
+    android_version: str | None = None,
+    expected_sha256: str | None = None,
+    backup_dir: pathlib.Path = DEFAULT_BACKUP_DIR,
+    staging_parent: pathlib.Path | None = None,
+    allow_custom_hash: bool = False,
+    safe_translator_mode: bool = False,
+    run_upgrade: bool = True,
+    restart_service: bool = False,
+    replace_existing: bool = False,
+    download: bool = False,
+    waydroid_bin: str | None = None,
+    systemctl_bin: str | None = None,
+    url_opener=None,
+    cpuinfo_path: pathlib.Path = pathlib.Path("/proc/cpuinfo"),
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+    unregister_binfmt: bool = False,
+) -> dict:
+    if waydroid_dir.is_symlink():
+        raise ValueError(f"Refusing symlink waydroid_dir: {waydroid_dir}")
+    if backup_dir.is_symlink():
+        raise ValueError(f"Refusing symlink backup_dir: {backup_dir}")
+    if zip_path is None and not download:
+        raise ValueError("Must provide --zip PATH or --download")
+    if zip_path is not None and download:
+        raise ValueError("Specify either --zip PATH or --download, not both")
+
+    av = detect_android_version(waydroid_dir, android_version)
+    overlay_dir = waydroid_dir / "overlay"
+    overlay_system = overlay_dir / "system"
+    host_cpu = inspect_host_cpu(cpuinfo_path)
+
+    parent = staging_parent or waydroid_dir
+    parent.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix=".marklinux-arm-bridge-", dir=str(parent)) as tmpdir:
+        tmp_root = pathlib.Path(tmpdir)
+        os.chmod(tmp_root, 0o700)
+        if os.geteuid() == 0:
+            os.chown(tmp_root, 0, 0)
+
+        active_zip: pathlib.Path | None = None
+        downloaded_url: str | None = None
+
+        # Stage local --zip via O_NOFOLLOW into root-owned tmpdir BEFORE backend inference,
+        # hashing, validation, or extraction (eliminates TOCTOU).
+        if zip_path is not None:
+            active_zip = _stage_local_zip(zip_path, tmp_root / "staged_archive.zip")
+
+        resolved_backend = backend
+        selection_reason = "explicit_backend_flag"
+        if resolved_backend == "auto":
+            if active_zip is not None:
+                resolved_backend = _infer_backend_from_zip(active_zip)
+                selection_reason = "auto_inferred_from_zip"
+            else:
+                rec, _, rec_reason = recommend_backends_with_reason(av, host_cpu)
+                if rec is None:
+                    raise ValueError(
+                        f"Cannot auto-select native bridge backend for Android '{av}'; specify --backend"
+                    )
+                resolved_backend = rec
+                selection_reason = f"auto_{rec_reason}"
+
+        if resolved_backend not in BACKENDS:
+            raise ValueError(
+                f"Unsupported backend {resolved_backend!r}; expected one of {', '.join(BACKENDS)}"
+            )
+
+        if not replace_existing:
+            existing_props = read_waydroid_props(waydroid_dir)
+            existing_bridge = existing_props.get("ro.dalvik.vm.native.bridge", "")
+            existing_prop_backend = infer_backend_from_prop(existing_bridge)
+            existing_overlay_backends = detect_overlay_backends(overlay_system)
+            if resolved_backend == "libndk":
+                houdini_conflicts = detect_libhoudini_conflicts(overlay_system)
+                if houdini_conflicts or existing_prop_backend == "libhoudini":
+                    raise ValueError(
+                        f"Conflicting libhoudini installation detected "
+                        f"(files={houdini_conflicts}, bridge={existing_bridge!r}); "
+                        "pass --replace or use 'mark-arm-bridge switch-backend' to replace the active backend."
+                    )
+            competing: set[str] = {
+                b for b in existing_overlay_backends if b != resolved_backend
+            }
+            if existing_prop_backend and existing_prop_backend != resolved_backend:
+                competing.add(existing_prop_backend)
+            if competing:
+                raise ValueError(
+                    f"Different native bridge backend(s) already installed ({', '.join(sorted(competing))}); "
+                    "pass --replace or use 'mark-arm-bridge switch-backend' to replace the active backend."
+                )
+
+        if download:
+            dl_target = tmp_root / f"{resolved_backend}-a{av}.zip"
+            active_zip, _ = _download_pinned_archive(
+                resolved_backend, av, dl_target, opener=url_opener
+            )
+            downloaded_url = str(PINNED_ARCHIVES[resolved_backend][av][0]["url"])
+
+        assert active_zip is not None
+        md5_hex, sha_hex, matched_variant = _verify_archive_digests(
+            active_zip, resolved_backend, av, expected_sha256, allow_custom_hash
+        )
+        validate_zip_members(active_zip)
+
+        extract_dir = tmp_root / "extract"
+        extract_dir.mkdir()
+        payload_root = _safe_extract_prebuilts(active_zip, extract_dir, resolved_backend)
+
+        # Pre-commit staging gate: verify required paths, ELF headers, linker configs,
+        # and binfmt_misc configs BEFORE backing up or mutating live overlay/system.
+        missing_in_archive = [
+            rel for rel in _backend_required_relpaths(resolved_backend) if not (payload_root / rel).exists()
+        ]
+        if missing_in_archive:
+            raise ValueError(
+                f"Archive for {resolved_backend} is missing required paths: {', '.join(missing_in_archive)}"
+            )
+
+        staging_elf = validate_overlay_elfs(payload_root, resolved_backend)
+        if not staging_elf["ok"]:
+            raise ValueError(
+                f"Staging ELF validation failed for {resolved_backend}: "
+                + "; ".join(staging_elf["errors"][:5])
+            )
+        staging_linker = validate_linker_configs(payload_root, resolved_backend)
+        if not staging_linker["ok"]:
+            raise ValueError(
+                f"Staging linker config validation failed for {resolved_backend}: "
+                + "; ".join(staging_linker["errors"][:5])
+            )
+        staging_binfmt = validate_binfmt_configs(payload_root, resolved_backend)
+        if not staging_binfmt["ok"]:
+            raise ValueError(
+                f"Staging binfmt_misc validation failed for {resolved_backend}: "
+                + "; ".join(staging_binfmt["errors"][:5])
+            )
+
+        _backup_waydroid_state(waydroid_dir, backup_dir)
+
+        installed_paths: list[str] = []
+        binfmt_unregistered: list[str] = []
+        try:
+            _ensure_dir_perms(overlay_dir, gid=0, root=waydroid_dir)
+            _ensure_dir_perms(overlay_system, gid=0, root=waydroid_dir)
+            overlay_system_resolved = overlay_system.resolve()
+
+            removed_competing = _remove_backend_overlay_files(
+                overlay_system, BACKENDS, backup_dir=backup_dir
+            )
+            if unregister_binfmt or removed_competing or replace_existing:
+                binfmt_unregistered = _unregister_binfmt_misc_entries(binfmt_dir)
+
+            for src in sorted(payload_root.rglob("*")):
+                rel = src.relative_to(payload_root)
+                dst = overlay_system / rel
+                in_bin = _is_bin_relpath(rel)
+                gid = ANDROID_SHELL_GID if in_bin else 0
+                if src.is_symlink():
+                    link_target = os.readlink(src)
+                    _validate_relative_symlink_target(
+                        rel.as_posix(), link_target.encode("utf-8"), "overlay root"
+                    )
+                    _ensure_overlay_parent_dirs(overlay_system, rel.parent, waydroid_dir=waydroid_dir)
+                    if os.path.lexists(dst):
+                        if dst.is_dir() and not dst.is_symlink():
+                            shutil.rmtree(dst)
+                        else:
+                            dst.unlink()
+                    os.symlink(link_target, dst)
+                    if os.geteuid() == 0:
+                        os.lchown(dst, 0, gid)
+                    _apply_selinux_label(dst, rel)
+                    installed_paths.append(rel.as_posix())
+                elif src.is_dir():
+                    _ensure_overlay_parent_dirs(overlay_system, rel, waydroid_dir=waydroid_dir)
+                else:
+                    _ensure_overlay_parent_dirs(overlay_system, rel.parent, waydroid_dir=waydroid_dir)
+                    mode = 0o755 if _is_exec_relpath(rel) else 0o644
+                    _atomic_copy_regular_file(src, dst, mode, gid=gid, root=waydroid_dir)
+                    _apply_selinux_label(dst, rel)
+                    installed_paths.append(rel.as_posix())
+
+            for rel_str in installed_paths:
+                dst = overlay_system / rel_str
+                if dst.is_symlink():
+                    resolved = pathlib.Path(os.path.realpath(dst))
+                    if resolved != overlay_system_resolved and not str(resolved).startswith(
+                        str(overlay_system_resolved) + os.sep
+                    ):
+                        dst.unlink()
+                        raise ValueError(f"Installed symlink resolves outside overlay/system: {rel_str}")
+
+            rc_fixes = _fix_overlay_rc_and_perms(overlay_system)
+
+            props_to_write, remove_keys = _backend_props_and_removals(
+                resolved_backend, safe_translator_mode
+            )
+            _update_waydroid_cfg(
+                waydroid_dir, props_to_write, remove_keys=remove_keys, ensure_mount_overlays=True
+            )
+            _update_waydroid_base_prop(waydroid_dir, props_to_write, remove_keys=remove_keys)
+            _update_prop_file(
+                waydroid_dir / "waydroid.prop",
+                props_to_write,
+                remove_keys=remove_keys,
+                create_if_missing=False,
+            )
+
+            _atomic_write_text(
+                backup_dir / "installed_files.json",
+                json.dumps(
+                    {
+                        "backend": resolved_backend,
+                        "variant": matched_variant,
+                        "sha256": sha_hex,
+                        "md5": md5_hex,
+                        "android_version": av,
+                        "safe_translator_mode": safe_translator_mode if resolved_backend == "libndk" else False,
+                        "files": installed_paths,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                0o644,
+            )
+        except BaseException as orig_exc:
+            try:
+                _atomic_write_text(
+                    backup_dir / "installed_files.json",
+                    json.dumps({"backend": resolved_backend, "files": installed_paths}, indent=2)
+                    + "\n",
+                    0o644,
+                )
+                rollback(waydroid_dir, backup_dir, run_upgrade=False, binfmt_dir=binfmt_dir)
+            except BaseException as rb_exc:
+                print(
+                    f"CRITICAL: automatic rollback failed after install error ({orig_exc}): {rb_exc}",
+                    file=sys.stderr,
+                )
+                raise RuntimeError(
+                    f"Install failed ({orig_exc}) and automatic rollback also failed: {rb_exc}"
+                ) from rb_exc
+            raise
+
+    upgrade = _maybe_run_waydroid_upgrade(waydroid_dir, run_upgrade, waydroid_bin)
+    expire_warnings = (
+        scan_houdini_expire_markers(overlay_system) if resolved_backend == "libhoudini" else []
+    )
+    install_warnings = _vendor_variant_warnings(
+        resolved_backend, host_cpu, variant=matched_variant
+    )
+
+    if not upgrade.get("ok", True):
+        rollback_error: str | None = None
+        rolled_back = False
+        try:
+            rb_out = rollback(waydroid_dir, backup_dir, run_upgrade=False, binfmt_dir=binfmt_dir)
+            rolled_back = rb_out.get("status") == "ROLLED_BACK"
+        except BaseException as rb_exc:
+            rollback_error = str(rb_exc)
+            print(
+                f"CRITICAL: rollback after failed waydroid upgrade also failed: {rb_exc}",
+                file=sys.stderr,
+            )
+        err_msg = (
+            f"waydroid upgrade -o failed (rc={upgrade.get('returncode')}): "
+            f"{upgrade.get('stderr') or upgrade.get('reason', 'unknown error')}"
+        )
+        res_fail: dict[str, object] = {
+            "status": "FAILED",
+            "error": err_msg,
+            "rolled_back": rolled_back,
+            "backend": resolved_backend,
+            "variant": matched_variant,
+            "android_version": av,
+            "host_cpu_vendor": host_cpu.get("vendor_id"),
+            "host_cpu_isa": host_cpu,
+            "selection_reason": selection_reason,
+            "binfmt_unregistered": binfmt_unregistered,
+            "warnings": install_warnings,
+            "upgrade": upgrade,
+            "restart": {"attempted": False, "ok": True, "reason": "skipped_due_to_upgrade_failure"},
+        }
+        if rollback_error is not None:
+            res_fail["rollback_error"] = rollback_error
+        return res_fail
+
+    restart = _maybe_restart_waydroid_service(waydroid_dir, restart_service, systemctl_bin)
+    status_str = "INSTALLED" if restart.get("ok", True) else "FAILED"
+    result: dict[str, object] = {
+        "status": status_str,
+        "backend": resolved_backend,
+        "variant": matched_variant,
+        "android_version": av,
+        "downloaded_url": downloaded_url,
+        "md5": md5_hex,
+        "sha256": sha_hex,
+        "files_installed": len(installed_paths),
+        "competing_files_removed": len(removed_competing),
+        "binfmt_unregistered": binfmt_unregistered,
+        "safe_translator_mode": safe_translator_mode if resolved_backend == "libndk" else False,
+        "supported_arm_abis": ["arm64-v8a"] if resolved_backend == "teto" else ["arm64-v8a", "armeabi-v7a", "armeabi"],
+        "host_cpu_vendor": host_cpu.get("vendor_id"),
+        "host_cpu_isa": host_cpu,
+        "selection_reason": selection_reason,
+        "rc_fixes": rc_fixes,
+        "expire_date_markers": expire_warnings,
+        "warnings": install_warnings,
+        "upgrade": upgrade,
+        "restart": restart,
+    }
+    if not restart.get("ok", True):
+        result["error"] = (
+            f"waydroid-container.service restart failed (rc={restart.get('returncode')}): "
+            f"{restart.get('stderr') or restart.get('reason', 'unknown error')}"
+        )
+        result["rolled_back"] = False
+    return result
+
+
+def install_from_zip(
+    waydroid_dir: pathlib.Path,
+    zip_path: pathlib.Path,
+    android_version: str,
+    expected_sha256: str | None,
+    backup_dir: pathlib.Path,
+    staging_parent: pathlib.Path | None = None,
+    allow_custom_hash: bool = False,
+    safe_translator_mode: bool = False,
+    run_upgrade: bool = True,
+    waydroid_bin: str | None = None,
+    *,
+    backend: str = "teto",
+    replace_existing: bool = False,
+    cpuinfo_path: pathlib.Path = pathlib.Path("/proc/cpuinfo"),
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+) -> dict:
+    """Wrapper around ``install_backend`` defaulting to Apache-2.0 ``teto`` (ARM64-only)."""
+    return install_backend(
+        waydroid_dir,
+        zip_path,
+        backend=backend,
+        android_version=android_version,
+        expected_sha256=expected_sha256,
+        backup_dir=backup_dir,
+        staging_parent=staging_parent,
+        allow_custom_hash=allow_custom_hash,
+        safe_translator_mode=safe_translator_mode,
+        run_upgrade=run_upgrade,
+        replace_existing=replace_existing,
+        waydroid_bin=waydroid_bin,
+        cpuinfo_path=cpuinfo_path,
+        binfmt_dir=binfmt_dir,
+    )
+
+
+def switch_backend(
+    waydroid_dir: pathlib.Path,
+    backend: str,
+    zip_path: pathlib.Path | None = None,
+    *,
+    android_version: str | None = None,
+    expected_sha256: str | None = None,
+    backup_dir: pathlib.Path = DEFAULT_BACKUP_DIR,
+    staging_parent: pathlib.Path | None = None,
+    allow_custom_hash: bool = False,
+    safe_translator_mode: bool = False,
+    run_upgrade: bool = True,
+    restart_service: bool = False,
+    download: bool = False,
+    waydroid_bin: str | None = None,
+    systemctl_bin: str | None = None,
+    url_opener=None,
+    cpuinfo_path: pathlib.Path = pathlib.Path("/proc/cpuinfo"),
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+) -> dict:
+    if backend not in BACKENDS:
+        raise ValueError(f"switch-backend requires an explicit backend ({', '.join(BACKENDS)}), got {backend!r}")
+    res = install_backend(
+        waydroid_dir,
+        zip_path,
+        backend=backend,
+        android_version=android_version,
+        expected_sha256=expected_sha256,
+        backup_dir=backup_dir,
+        staging_parent=staging_parent,
+        allow_custom_hash=allow_custom_hash,
+        safe_translator_mode=safe_translator_mode,
+        run_upgrade=run_upgrade,
+        restart_service=restart_service,
+        replace_existing=True,
+        download=download,
+        waydroid_bin=waydroid_bin,
+        systemctl_bin=systemctl_bin,
+        url_opener=url_opener,
+        cpuinfo_path=cpuinfo_path,
+        binfmt_dir=binfmt_dir,
+        unregister_binfmt=True,
+    )
+    res["action"] = "SWITCHED_BACKEND"
+    return res
+
+
+def repair(
+    waydroid_dir: pathlib.Path,
+    *,
+    backend: str | None = None,
+    android_version: str | None = None,
+    safe_translator_mode: bool | None = None,
+    run_upgrade: bool = True,
+    restart_service: bool = False,
+    waydroid_bin: str | None = None,
+    systemctl_bin: str | None = None,
+) -> dict:
+    if waydroid_dir.is_symlink():
+        raise ValueError(f"Refusing symlink waydroid_dir: {waydroid_dir}")
+    overlay_system = waydroid_dir / "overlay" / "system"
+    if os.path.lexists(waydroid_dir / "overlay"):
+        _refuse_symlink_components(waydroid_dir, waydroid_dir / "overlay", leaf_must_be_dir=True)
+    if os.path.lexists(overlay_system):
+        _refuse_symlink_components(waydroid_dir, overlay_system, leaf_must_be_dir=True)
+
+    merged_props = read_waydroid_props(waydroid_dir)
+    base_props = read_prop_file(waydroid_dir / "waydroid_base.prop")
+    _, cfg_props = read_waydroid_cfg(waydroid_dir)
+
+    found_backends = detect_overlay_backends(overlay_system)
+    prop_backend = infer_backend_from_prop(merged_props.get("ro.dalvik.vm.native.bridge"))
+
+    target_backend: str | None = None
+    if backend is not None:
+        if backend not in BACKENDS:
+            raise ValueError(f"Unsupported backend {backend!r}; expected one of {', '.join(BACKENDS)}")
+        target_backend = backend
+    elif prop_backend and prop_backend in found_backends:
+        target_backend = prop_backend
+    elif len(found_backends) == 1 and (prop_backend is None or prop_backend in found_backends):
+        target_backend = next(iter(found_backends))
+    elif len(found_backends) > 1 and prop_backend is None:
+        raise ValueError(
+            f"Ambiguous native bridge state: multiple backends exist in overlay "
+            f"({', '.join(sorted(found_backends))}) and ro.dalvik.vm.native.bridge is unset; "
+            f"specify --backend ({', '.join(BACKENDS)})."
+        )
+    elif prop_backend:
+        target_backend = prop_backend
+
+    if target_backend is None:
+        raise ValueError("No native bridge installation detected to repair; run install first.")
+
+    other_backends = tuple(b for b in BACKENDS if b != target_backend)
+    orphans_removed = _remove_backend_overlay_files(
+        overlay_system, other_backends, exclude_owned_by=target_backend
+    )
+
+    rc_fixes = _fix_overlay_rc_and_perms(overlay_system)
+    perms_fixed = 0
+    if overlay_system.is_dir():
+        _ensure_dir_perms(waydroid_dir / "overlay", gid=0, root=waydroid_dir)
+        _ensure_dir_perms(overlay_system, gid=0, root=waydroid_dir)
+        overlay_resolved = overlay_system.resolve()
+        for p in sorted(overlay_system.rglob("*")):
+            rel = p.relative_to(overlay_system)
+            _refuse_symlink_components(waydroid_dir, p.parent, leaf_must_be_dir=True)
+            in_bin = _is_bin_relpath(rel)
+            gid = ANDROID_SHELL_GID if in_bin else 0
+            if p.is_symlink():
+                if p.is_dir():
+                    raise ValueError(f"Refusing symlink directory inside overlay/system: {p}")
+                link_target = os.readlink(p)
+                _validate_relative_symlink_target(
+                    rel.as_posix(), link_target.encode("utf-8"), "overlay root"
+                )
+                resolved = pathlib.Path(os.path.realpath(p))
+                if resolved != overlay_resolved and not str(resolved).startswith(
+                    str(overlay_resolved) + os.sep
+                ):
+                    raise ValueError(f"Symlink escapes overlay/system: {rel}")
+                if os.geteuid() == 0:
+                    os.lchown(p, 0, gid)
+                _apply_selinux_label(p, rel)
+                continue
+            if p.is_dir():
+                _ensure_dir_perms(p, gid=gid, root=waydroid_dir)
+            else:
+                mode = 0o755 if _is_exec_relpath(rel) else 0o644
+                fd = os.open(str(p), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    os.fchmod(fd, mode)
+                    if os.geteuid() == 0:
+                        os.fchown(fd, 0, gid)
+                finally:
+                    os.close(fd)
+                _apply_selinux_label(p, rel)
+            perms_fixed += 1
+
+    if safe_translator_mode is None:
+        use_safe = (
+            (base_props.get(SAFE_TRANSLATOR_MODE_KEY) or cfg_props.get(SAFE_TRANSLATOR_MODE_KEY))
+            == SAFE_TRANSLATOR_MODE_VALUE
+        )
+    else:
+        use_safe = safe_translator_mode
+
+    props_to_write, remove_keys = _backend_props_and_removals(target_backend, use_safe)
+    _update_waydroid_cfg(waydroid_dir, props_to_write, remove_keys=remove_keys, ensure_mount_overlays=True)
+    _update_waydroid_base_prop(waydroid_dir, props_to_write, remove_keys=remove_keys)
+    _update_prop_file(
+        waydroid_dir / "waydroid.prop",
+        props_to_write,
+        remove_keys=remove_keys,
+        create_if_missing=False,
+    )
+
+    upgrade = _maybe_run_waydroid_upgrade(waydroid_dir, run_upgrade, waydroid_bin)
+    restart = _maybe_restart_waydroid_service(waydroid_dir, restart_service, systemctl_bin)
+    st = build_status(waydroid_dir, android_version)
+    return {
+        "status": "REPAIRED" if (upgrade.get("ok", True) and restart.get("ok", True)) else "FAILED",
+        "backend": target_backend,
+        "orphans_removed": len(orphans_removed),
+        "orphan_paths": orphans_removed,
+        "perms_fixed": perms_fixed,
+        "rc_fixes": rc_fixes,
+        "upgrade": upgrade,
+        "restart": restart,
+        "installed": st["installed"],
+        "issues": st["issues"],
+    }
+
+
+def uninstall(
+    waydroid_dir: pathlib.Path,
+    backup_dir: pathlib.Path = DEFAULT_BACKUP_DIR,
+    *,
+    run_upgrade: bool = True,
+    restart_service: bool = False,
+    waydroid_bin: str | None = None,
+    systemctl_bin: str | None = None,
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+) -> dict:
+    if waydroid_dir.is_symlink():
+        raise ValueError(f"Refusing symlink waydroid_dir: {waydroid_dir}")
+    if backup_dir.is_symlink():
+        raise ValueError(f"Refusing symlink backup_dir: {backup_dir}")
+
+    _backup_waydroid_state(waydroid_dir, backup_dir)
+    overlay_system = waydroid_dir / "overlay" / "system"
+    removed = _remove_backend_overlay_files(overlay_system, BACKENDS, backup_dir=backup_dir)
+    binfmt_unregistered = _unregister_binfmt_misc_entries(binfmt_dir)
+
+    _update_waydroid_cfg(
+        waydroid_dir,
+        BASE_X86_ABILIST_PROPS,
+        remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+        ensure_mount_overlays=False,
+    )
+    _update_waydroid_base_prop(
+        waydroid_dir,
+        BASE_X86_ABILIST_PROPS,
+        remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+    )
+    _update_prop_file(
+        waydroid_dir / "waydroid.prop",
+        BASE_X86_ABILIST_PROPS,
+        remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+        create_if_missing=False,
+    )
+
+    _atomic_write_text(
+        backup_dir / "installed_files.json",
+        json.dumps({"backend": None, "files": []}, indent=2) + "\n",
+        0o644,
+    )
+
+    upgrade = _maybe_run_waydroid_upgrade(waydroid_dir, run_upgrade, waydroid_bin)
+    restart = _maybe_restart_waydroid_service(waydroid_dir, restart_service, systemctl_bin)
+    return {
+        "status": "UNINSTALLED" if (upgrade.get("ok", True) and restart.get("ok", True)) else "FAILED",
+        "files_removed": len(removed),
+        "removed_paths": removed,
+        "binfmt_unregistered": binfmt_unregistered,
+        "upgrade": upgrade,
+        "restart": restart,
+    }
+
+
+def _restore_backed_up_overlay(
+    overlay_system: pathlib.Path,
+    backup_dir: pathlib.Path,
+    *,
+    waydroid_dir: pathlib.Path | None = None,
+) -> int:
+    manifest_path = backup_dir / "overlay_backup_manifest.json"
+    _refuse_symlink(manifest_path, "overlay_backup_manifest.json")
+    if not manifest_path.is_file():
+        return 0
+    overlay_backup_dir = backup_dir / "overlay_backup"
+    if overlay_backup_dir.is_symlink():
+        raise ValueError(f"Refusing symlink overlay_backup: {overlay_backup_dir}")
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = data.get("entries", [])
+    if not isinstance(entries, list):
+        raise ValueError("Malformed overlay_backup_manifest.json: 'entries' must be a list")
+
+    check_root = waydroid_dir if waydroid_dir is not None else overlay_system.parent.parent
+    _ensure_dir_perms(overlay_system.parent, gid=0, root=check_root)
+    _ensure_dir_perms(overlay_system, gid=0, root=check_root)
+    overlay_resolved = overlay_system.resolve()
+    restored = 0
+
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("Malformed entry in overlay_backup_manifest.json")
+        rel = item.get("rel")
+        etype = item.get("type")
+        parts = _validate_rel_posix(str(rel or ""), "overlay_backup_manifest.json")
+        _refuse_symlink_components(overlay_system, overlay_system.joinpath(*parts[:-1]), leaf_must_be_dir=True)
+        dst = overlay_system.joinpath(*parts)
+        rel_pure = pathlib.PurePosixPath(rel)
+        _ensure_overlay_parent_dirs(overlay_system, rel_pure.parent, waydroid_dir=check_root)
+        gid = ANDROID_SHELL_GID if _is_bin_relpath(rel_pure) else 0
+        if etype == "symlink":
+            target = item.get("target")
+            if not isinstance(target, str):
+                raise ValueError(f"Malformed symlink target in overlay_backup_manifest.json: {rel!r}")
+            _validate_relative_symlink_target(rel, target.encode("utf-8"), "overlay root")
+            if os.path.lexists(dst):
+                if dst.is_dir() and not dst.is_symlink():
+                    shutil.rmtree(dst)
+                else:
+                    dst.unlink()
+            os.symlink(target, dst)
+            resolved = pathlib.Path(os.path.realpath(dst))
+            if resolved != overlay_resolved and not str(resolved).startswith(str(overlay_resolved) + os.sep):
+                dst.unlink()
+                raise ValueError(f"Restored symlink escapes overlay/system: {rel!r}")
+            if os.geteuid() == 0:
+                os.lchown(dst, 0, gid)
+            _apply_selinux_label(dst, rel_pure)
+            restored += 1
+        elif etype == "file":
+            src = overlay_backup_dir.joinpath(*parts)
+            _refuse_symlink(src, f"overlay_backup/{rel}")
+            if not src.is_file():
+                raise ValueError(f"Missing backed-up overlay file: {src}")
+            mode = int(item.get("mode") or (0o755 if _is_exec_relpath(rel_pure) else 0o644))
+            _atomic_copy_regular_file(src, dst, mode, gid=gid, root=check_root)
+            _apply_selinux_label(dst, rel_pure)
+            restored += 1
+        else:
+            raise ValueError(f"Unknown entry type in overlay_backup_manifest.json: {etype!r}")
+    return restored
+
+
+def rollback(
+    waydroid_dir: pathlib.Path,
+    backup_dir: pathlib.Path,
+    *,
+    run_upgrade: bool = True,
+    restart_service: bool = False,
+    waydroid_bin: str | None = None,
+    systemctl_bin: str | None = None,
+    binfmt_dir: pathlib.Path = pathlib.Path("/proc/sys/fs/binfmt_misc"),
+) -> dict:
+    if waydroid_dir.is_symlink():
+        raise ValueError(f"Refusing symlink waydroid_dir: {waydroid_dir}")
+    if backup_dir.is_symlink():
+        raise ValueError(f"Refusing symlink backup_dir: {backup_dir}")
+    overlay_system = waydroid_dir / "overlay" / "system"
+    if os.path.lexists(waydroid_dir / "overlay"):
+        _refuse_symlink_components(waydroid_dir, waydroid_dir / "overlay", leaf_must_be_dir=True)
+    if os.path.lexists(overlay_system):
+        _refuse_symlink_components(waydroid_dir, overlay_system, leaf_must_be_dir=True)
+    overlay_root_resolved = overlay_system.resolve()
+    removed = 0
+    removed_rels: list[str] = []
+    files_rec = backup_dir / "installed_files.json"
+    _refuse_symlink(files_rec, "installed_files.json")
+    if files_rec.is_file():
+        data = json.loads(files_rec.read_text(encoding="utf-8"))
+        raw_files = data.get("files", [])
+        if not isinstance(raw_files, list):
+            raise ValueError("Malformed installed_files.json: 'files' must be a list")
+        for rel in raw_files:
+            parts = _validate_rel_posix(rel, "installed_files.json")
+            cur = overlay_system
+            for parent_part in parts[:-1]:
+                cur = cur / parent_part
+                if cur.is_symlink():
+                    raise ValueError(f"Refusing to traverse symlink parent during rollback: {cur}")
+            p = overlay_system.joinpath(*parts)
+            parent_resolved = p.parent.resolve()
+            if (
+                parent_resolved != overlay_root_resolved
+                and not str(parent_resolved).startswith(str(overlay_root_resolved) + os.sep)
+            ):
+                raise ValueError(f"Rollback target escapes overlay/system: {rel!r}")
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+                removed += 1
+                removed_rels.append(rel)
+
+    binfmt_unregistered = _unregister_binfmt_misc_entries(binfmt_dir)
+    restored = _restore_backed_up_overlay(overlay_system, backup_dir, waydroid_dir=waydroid_dir)
+    _prune_empty_bridge_dirs(overlay_system, extra_rels=removed_rels)
+
+    manifest_data: dict = {}
+    manifest_rec = backup_dir / "installed_manifest.json"
+    _refuse_symlink(manifest_rec, "installed_manifest.json")
+    if manifest_rec.is_file():
+        try:
+            manifest_data = json.loads(manifest_rec.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            manifest_data = {}
+
+    cfg_bak = backup_dir / "waydroid.cfg.bak"
+    _refuse_symlink(cfg_bak, "waydroid.cfg.bak")
+    cfg_path = waydroid_dir / "waydroid.cfg"
+    if cfg_bak.is_file():
+        _atomic_write_text(cfg_path, cfg_bak.read_text(encoding="utf-8"), 0o644)
+    elif cfg_path.is_file():
+        # Restore baseline x86_64/x86 abilist props instead of leaving abilist empty.
+        _update_waydroid_cfg(
+            waydroid_dir,
+            BASE_X86_ABILIST_PROPS,
+            remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+            ensure_mount_overlays=False,
+        )
+
+    base_prop_bak = backup_dir / "waydroid_base.prop.bak"
+    _refuse_symlink(base_prop_bak, "waydroid_base.prop.bak")
+    base_prop_path = waydroid_dir / "waydroid_base.prop"
+    if base_prop_bak.is_file():
+        _atomic_write_text(base_prop_path, base_prop_bak.read_text(encoding="utf-8"), 0o644)
+    elif base_prop_path.is_file():
+        _refuse_symlink(base_prop_path, "waydroid_base.prop")
+        if manifest_data.get("waydroid_base_prop_existed") is False:
+            remaining = [
+                line
+                for line in base_prop_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if not (
+                    "=" in line.strip()
+                    and not line.strip().startswith("#")
+                    and line.strip().split("=", 1)[0].strip() in ALL_BRIDGE_MANAGED_KEYS
+                )
+            ]
+            if not any(line.strip() for line in remaining):
+                base_prop_path.unlink()
+            else:
+                _update_prop_file(
+                    base_prop_path,
+                    BASE_X86_ABILIST_PROPS,
+                    remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+                    create_if_missing=False,
+                )
+        else:
+            _update_prop_file(
+                base_prop_path,
+                BASE_X86_ABILIST_PROPS,
+                remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+                create_if_missing=False,
+            )
+
+    waydroid_prop_bak = backup_dir / "waydroid.prop.bak"
+    _refuse_symlink(waydroid_prop_bak, "waydroid.prop.bak")
+    waydroid_prop_path = waydroid_dir / "waydroid.prop"
+    if waydroid_prop_bak.is_file():
+        _atomic_write_text(waydroid_prop_path, waydroid_prop_bak.read_text(encoding="utf-8"), 0o644)
+    elif os.path.lexists(waydroid_prop_path):
+        _refuse_symlink(waydroid_prop_path, "waydroid.prop")
+        if manifest_data.get("waydroid_prop_existed") is False:
+            waydroid_prop_path.unlink()
+        else:
+            _update_prop_file(
+                waydroid_prop_path,
+                BASE_X86_ABILIST_PROPS,
+                remove_keys=UNINSTALL_REMOVED_PROP_KEYS,
+                create_if_missing=False,
+            )
+
+    if restored == 0:
+        _atomic_write_text(
+            backup_dir / "installed_files.json",
+            json.dumps({"backend": None, "files": []}, indent=2) + "\n",
+            0o644,
+        )
+
+    upgrade = _maybe_run_waydroid_upgrade(waydroid_dir, run_upgrade, waydroid_bin)
+    restart = _maybe_restart_waydroid_service(waydroid_dir, restart_service, systemctl_bin)
+    return {
+        "status": "ROLLED_BACK"
+        if (upgrade.get("ok", True) and restart.get("ok", True))
+        else "FAILED",
+        "files_removed": removed,
+        "files_restored": restored,
+        "binfmt_unregistered": binfmt_unregistered,
+        "upgrade": upgrade,
+        "restart": restart,
+    }
+
+
+def _result_exit_code(res: dict) -> int:
+    if res.get("status") == "FAILED":
+        return 1
+    if isinstance(res.get("upgrade"), dict) and res["upgrade"].get("ok") is False:
+        return 1
+    if isinstance(res.get("restart"), dict) and res["restart"].get("ok") is False:
+        return 1
+    return 0
+
+
+def _add_common_install_args(
+    sp: argparse.ArgumentParser, *, require_backend: bool = False, include_replace: bool = False
+) -> None:
+    sp.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+    if require_backend:
+        sp.add_argument("--backend", choices=BACKENDS, required=True)
+    else:
+        sp.add_argument("--backend", choices=("auto", *BACKENDS), default="auto")
+    sp.add_argument("--zip", type=pathlib.Path, default=None)
+    sp.add_argument("--download", action="store_true", help="Download verified archive from pinned upstream HTTPS URL")
+    sp.add_argument("--android-version", default=None)
+    sp.add_argument("--expected-sha256", default=None)
+    sp.add_argument("--backup-dir", type=pathlib.Path, default=DEFAULT_BACKUP_DIR)
+    sp.add_argument("--staging-dir", type=pathlib.Path, default=None)
+    sp.add_argument("--cpuinfo-path", type=pathlib.Path, default=pathlib.Path("/proc/cpuinfo"))
+    sp.add_argument("--allow-custom-hash", action="store_true")
+    sp.add_argument(
+        "--safe-translator-mode",
+        action="store_true",
+        help="Set ndk_translation.mode=interpret-only (cross-bitness ARM32+ARM64 safe mode mitigating AMD Ryzen HeavyOptimizeRegion crashes)",
+    )
+    sp.add_argument(
+        "--no-upgrade",
+        action="store_true",
+        help="Skip invoking 'waydroid upgrade -o' after updating waydroid.cfg and waydroid_base.prop",
+    )
+    sp.add_argument(
+        "--restart",
+        action="store_true",
+        help="Restart waydroid-container.service after updating overlay and properties",
+    )
+    if include_replace:
+        sp.add_argument(
+            "--replace",
+            action="store_true",
+            help="Explicitly replace a different currently installed native bridge backend",
+        )
+    sp.add_argument("--yes", action="store_true")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Mark Linux ARM64 Native Bridge manager (Teto-only policy default; legacy overlay detection/rollback supported)"
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    for name in ("status", "verify", "plan", "detect"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+        sp.add_argument("--android-version", default=None)
+        sp.add_argument("--cpuinfo-path", type=pathlib.Path, default=pathlib.Path("/proc/cpuinfo"))
+        sp.add_argument("--backup-dir", type=pathlib.Path, default=None)
+        sp.add_argument("--json", action="store_true")
+
+    sp_inst = sub.add_parser("install")
+    _add_common_install_args(sp_inst, require_backend=False, include_replace=True)
+
+    sp_inst_zip = sub.add_parser("install-from-zip")
+    sp_inst_zip.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+    sp_inst_zip.add_argument("--backend", choices=("auto", *BACKENDS), default="teto")
+    sp_inst_zip.add_argument("--zip", type=pathlib.Path, required=True)
+    sp_inst_zip.add_argument("--android-version", default=None)
+    sp_inst_zip.add_argument("--expected-sha256", default=None)
+    sp_inst_zip.add_argument("--backup-dir", type=pathlib.Path, default=DEFAULT_BACKUP_DIR)
+    sp_inst_zip.add_argument("--staging-dir", type=pathlib.Path, default=None)
+    sp_inst_zip.add_argument("--cpuinfo-path", type=pathlib.Path, default=pathlib.Path("/proc/cpuinfo"))
+    sp_inst_zip.add_argument("--allow-custom-hash", action="store_true")
+    sp_inst_zip.add_argument(
+        "--safe-translator-mode",
+        action="store_true",
+        help="Set ndk_translation.mode=interpret-only (cross-bitness ARM32+ARM64 safe mode mitigating AMD Ryzen HeavyOptimizeRegion crashes)",
+    )
+    sp_inst_zip.add_argument("--no-upgrade", action="store_true")
+    sp_inst_zip.add_argument("--restart", action="store_true")
+    sp_inst_zip.add_argument("--replace", action="store_true")
+    sp_inst_zip.add_argument("--yes", action="store_true")
+
+    sp_sw = sub.add_parser("switch-backend")
+    _add_common_install_args(sp_sw, require_backend=True, include_replace=False)
+
+    sp_rep = sub.add_parser("repair")
+    sp_rep.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+    sp_rep.add_argument("--backend", choices=BACKENDS, default=None)
+    sp_rep.add_argument("--android-version", default=None)
+    sp_rep.add_argument("--safe-translator-mode", action="store_true", default=None)
+    sp_rep.add_argument("--no-upgrade", action="store_true")
+    sp_rep.add_argument("--restart", action="store_true")
+    sp_rep.add_argument("--yes", action="store_true")
+
+    sp_un = sub.add_parser("uninstall")
+    sp_un.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+    sp_un.add_argument("--backup-dir", type=pathlib.Path, default=DEFAULT_BACKUP_DIR)
+    sp_un.add_argument("--no-upgrade", action="store_true")
+    sp_un.add_argument("--restart", action="store_true")
+    sp_un.add_argument("--yes", action="store_true")
+
+    sp_mode = sub.add_parser("set-translator-mode")
+    sp_mode.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+    sp_mode.add_argument("--mode", choices=VALID_TRANSLATOR_MODES, required=True)
+    sp_mode.add_argument("--no-upgrade", action="store_true")
+    sp_mode.add_argument("--yes", action="store_true")
+
+    sp_rb = sub.add_parser("rollback")
+    sp_rb.add_argument("--waydroid-dir", type=pathlib.Path, default=pathlib.Path("/var/lib/waydroid"))
+    sp_rb.add_argument("--backup-dir", type=pathlib.Path, default=None)
+    sp_rb.add_argument("--no-upgrade", action="store_true")
+    sp_rb.add_argument("--restart", action="store_true")
+    sp_rb.add_argument("--yes", action="store_true")
+
+    args = parser.parse_args(argv)
+    if args.cmd in ("status", "verify", "plan", "detect"):
+        if args.cmd == "detect":
+            st = detect_system(args.waydroid_dir, args.android_version, cpuinfo_path=args.cpuinfo_path)
+        else:
+            st = build_status(
+                args.waydroid_dir,
+                args.android_version,
+                cpuinfo_path=args.cpuinfo_path,
+                backup_dir=args.backup_dir,
+            )
+        if args.cmd == "plan":
+            st["action"] = "select_backend_and_supply_or_download_verified_archive"
+            st["proprietary_notice"] = (
+                "Mark Linux enforces Apache-2.0 FOSS teto on Android 13 (ARM64-only) and does not "
+                "redistribute Google proprietary libndk_translation or Intel proprietary libhoudini binaries."
+            )
+            st["digitalis_note"] = DIGITALIS_COMPAT_NOTE
+            st["backends"] = {
+                b: {
+                    "license": BACKEND_LICENSES[b],
+                    "supported_arm_abis": ["arm64-v8a"] if b == "teto" else ["arm64-v8a", "armeabi-v7a", "armeabi"],
+                    "archives": PINNED_ARCHIVES[b],
+                }
+                for b in BACKENDS
+            }
+        if args.json:
+            print(json.dumps(st, indent=2))
+        else:
+            print(
+                f"Android={st['android_version']} Backend={st['backend']} "
+                f"Installed={st['installed']} ARM32={st['arm32_ready']} ARM64={st['arm64_ready']} "
+                f"Bridge={st['bridge_library'] or 'none'} Recommended={st['recommended_backend'] or 'none'}"
+            )
+            for issue in st["issues"]:
+                print(f"  - [ISSUE] {issue}")
+            for warning in st["warnings"]:
+                print(f"  - [WARN] {warning}")
+        return 0 if (args.cmd != "verify" or st["installed"]) else 1
+
+    try:
+        if args.cmd == "install":
+            if not args.yes:
+                print("Refusing to mutate Waydroid overlay without --yes.", file=sys.stderr)
+                return 2
+            res = install_backend(
+                args.waydroid_dir,
+                args.zip,
+                backend=args.backend,
+                android_version=args.android_version,
+                expected_sha256=args.expected_sha256,
+                backup_dir=args.backup_dir,
+                staging_parent=args.staging_dir,
+                allow_custom_hash=args.allow_custom_hash,
+                safe_translator_mode=args.safe_translator_mode,
+                run_upgrade=not args.no_upgrade,
+                restart_service=args.restart,
+                replace_existing=args.replace,
+                download=args.download,
+                cpuinfo_path=args.cpuinfo_path,
+            )
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+
+        if args.cmd == "install-from-zip":
+            if not args.yes:
+                print("Refusing to mutate Waydroid overlay without --yes.", file=sys.stderr)
+                return 2
+            av = detect_android_version(args.waydroid_dir, args.android_version)
+            res = install_from_zip(
+                args.waydroid_dir,
+                args.zip,
+                av,
+                args.expected_sha256,
+                args.backup_dir,
+                args.staging_dir,
+                args.allow_custom_hash,
+                safe_translator_mode=args.safe_translator_mode,
+                run_upgrade=not args.no_upgrade,
+                backend=args.backend,
+                replace_existing=args.replace,
+                cpuinfo_path=args.cpuinfo_path,
+            )
+            if args.restart and res.get("status") != "FAILED":
+                res["restart"] = _maybe_restart_waydroid_service(args.waydroid_dir, True)
+                if not res["restart"].get("ok", True):
+                    res["status"] = "FAILED"
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+
+        if args.cmd == "switch-backend":
+            if not args.yes:
+                print("Refusing to switch Waydroid native bridge backend without --yes.", file=sys.stderr)
+                return 2
+            res = switch_backend(
+                args.waydroid_dir,
+                args.backend,
+                args.zip,
+                android_version=args.android_version,
+                expected_sha256=args.expected_sha256,
+                backup_dir=args.backup_dir,
+                staging_parent=args.staging_dir,
+                allow_custom_hash=args.allow_custom_hash,
+                safe_translator_mode=args.safe_translator_mode,
+                run_upgrade=not args.no_upgrade,
+                restart_service=args.restart,
+                download=args.download,
+                cpuinfo_path=args.cpuinfo_path,
+            )
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+
+        if args.cmd == "repair":
+            if not args.yes:
+                print("Refusing to repair Waydroid overlay without --yes.", file=sys.stderr)
+                return 2
+            res = repair(
+                args.waydroid_dir,
+                backend=args.backend,
+                android_version=args.android_version,
+                safe_translator_mode=args.safe_translator_mode,
+                run_upgrade=not args.no_upgrade,
+                restart_service=args.restart,
+            )
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+
+        if args.cmd == "uninstall":
+            if not args.yes:
+                print("Refusing to uninstall Waydroid native bridge without --yes.", file=sys.stderr)
+                return 2
+            res = uninstall(
+                args.waydroid_dir,
+                args.backup_dir,
+                run_upgrade=not args.no_upgrade,
+                restart_service=args.restart,
+            )
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+
+        if args.cmd == "set-translator-mode":
+            if not args.yes:
+                print("Refusing to mutate Waydroid properties without --yes.", file=sys.stderr)
+                return 2
+            res = set_translator_mode(
+                args.waydroid_dir,
+                args.mode,
+                run_upgrade=not args.no_upgrade,
+            )
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+
+        if args.cmd == "rollback":
+            if not args.yes:
+                print("Refusing to rollback Waydroid overlay without --yes.", file=sys.stderr)
+                return 2
+            bak = args.backup_dir
+            if bak is None:
+                bak = DEFAULT_BACKUP_DIR if DEFAULT_BACKUP_DIR.exists() or not LEGACY_BACKUP_DIR.exists() else LEGACY_BACKUP_DIR
+            res = rollback(
+                args.waydroid_dir,
+                bak,
+                run_upgrade=not args.no_upgrade,
+                restart_service=args.restart,
+            )
+            print(json.dumps(res, indent=2))
+            return _result_exit_code(res)
+    except (ValueError, urllib.error.URLError, OSError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

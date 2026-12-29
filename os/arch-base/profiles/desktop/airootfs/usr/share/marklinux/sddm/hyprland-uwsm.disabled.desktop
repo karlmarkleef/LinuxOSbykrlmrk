@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Hyprland (uwsm-managed)
+Comment=Disabled on Mark Linux because uwsm is not installed
+Exec=/bin/false
+Type=Application
+Hidden=true
+NoDisplay=true

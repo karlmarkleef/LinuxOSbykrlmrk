@@ -2,21 +2,11 @@
 //!
 //! This module provides a compatibility layer over the new DRM/GBM backend.
 
-use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
-
-use crate::{
-    BufferConfig, BufferHandle, BufferUsage, DrmFormat, GraphicsBridgeConfig, GraphicsBridgeError,
-    Size,
-};
+use tracing::{info, warn};
 
 /// DRM Manager for graphics operations
 ///

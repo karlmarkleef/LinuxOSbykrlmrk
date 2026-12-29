@@ -1,0 +1,8 @@
+[Default Applications]
+application/vnd.android.package-archive=mark-apk-installer.desktop
+
+[Added Associations]
+application/vnd.android.package-archive=mark-apk-installer.desktop;
+
+[Removed Associations]
+application/vnd.android.package-archive=waydroid.app.install.desktop;

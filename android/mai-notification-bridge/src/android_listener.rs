@@ -4,7 +4,7 @@ use crate::{AndroidNotification, NotificationBridgeError};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{Mutex, mpsc};
-use tracing::{debug, error, info, warn};
+use tracing::info;
 
 /// Android NotificationListenerService wrapper
 pub struct AndroidNotificationListener {

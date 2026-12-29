@@ -1,17 +1,14 @@
 //! Image management for Android platform
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tokio::sync::RwLock;
+use tracing::info;
 
 use super::{AndroidPlatformConfig, AndroidPlatformError, Architecture, ImageInfo, LayerInfo};
 
@@ -144,7 +141,7 @@ impl ImageManager {
         }
 
         let output_str = String::from_utf8_lossy(&output.stdout);
-        let mut images: Vec<serde_json::Value> = serde_json::from_str(&output_str)?;
+        let images: Vec<serde_json::Value> = serde_json::from_str(&output_str)?;
 
         if let Some(img) = images.first() {
             let image_info = ImageInfo {
@@ -170,11 +167,11 @@ impl ImageManager {
                 size_bytes: img["Size"].as_u64().unwrap_or(0),
                 created_at: SystemTime::now(),
                 architecture: self
-                    .detect_architecture(&img)
+                    .detect_architecture(img)
                     .await
                     .unwrap_or(Architecture::X86_64),
                 os: img["Os"].as_str().unwrap_or("linux").to_string(),
-                layers: self.extract_layers(&img).await.unwrap_or_default(),
+                layers: self.extract_layers(img).await.unwrap_or_default(),
             };
 
             return Ok(image_info);
@@ -230,7 +227,7 @@ impl ImageManager {
     /// Build image from Dockerfile
     pub async fn build_image(
         &self,
-        dockerfile: &PathBuf,
+        dockerfile: &Path,
         tag: String,
     ) -> Result<ImageInfo, AndroidPlatformError> {
         info!("Building image: {}", tag);

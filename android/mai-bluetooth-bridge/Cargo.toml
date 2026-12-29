@@ -1,0 +1,10 @@
+[package]
+name = "mai-bluetooth-bridge"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Host BlueZ to Android Bluetooth bridge model and security boundary for MAI"
+
+[lib]
+name = "mai_bluetooth_bridge"
+path = "src/lib.rs"

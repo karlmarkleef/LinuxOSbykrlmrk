@@ -1,7 +1,7 @@
 //! Integration tests for DRM/GBM backend
 
 use mai_graphics_bridge::{
-    BufferConfig, BufferUsage, DrmFormat, GraphicsBridge, GraphicsBridgeConfig, Size,
+    BufferConfig, BufferUsage, DrmFormat, GraphicsBridge, GraphicsBridgeConfig,
 };
 
 #[tokio::test]

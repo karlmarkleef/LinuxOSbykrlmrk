@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/vnd.android.package-archive">
+    <comment>Android Application Package</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.apk"/>
+    <icon name="application-vnd.android.package-archive"/>
+  </mime-type>
+</mime-info>

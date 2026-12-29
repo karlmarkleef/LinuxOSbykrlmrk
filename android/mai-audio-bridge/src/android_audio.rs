@@ -14,12 +14,10 @@ use crate::{
     AudioBackend, AudioBridgeError, AudioBridgeResult, AudioFocusGain, AudioFocusResult,
     AudioFormat, AudioStreamType, ChannelLayout, DeviceDirection, PipeWireBackend, SampleFormat,
 };
-use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::SystemTime;
 use uuid::Uuid;
 
 /// Android audio system integration.
@@ -80,7 +78,7 @@ impl AndroidAudio {
 
         // If a stream already exists for this type, close it first.
         let existing_id = {
-            let mut streams = self.streams.lock().unwrap();
+            let streams = self.streams.lock().unwrap();
             streams.get(&stream_type).copied()
         };
         if let Some(existing_id) = existing_id {
@@ -90,7 +88,7 @@ impl AndroidAudio {
         }
 
         let stream = backend
-            .open_stream(format.clone(), DeviceDirection::Output, None)
+            .open_stream(format, DeviceDirection::Output, None)
             .await?;
 
         let stream_id = stream.id();
@@ -316,38 +314,28 @@ impl Default for AudioPolicy {
 }
 
 /// AudioFlinger - low-level audio mixing
+#[derive(Default)]
 pub struct AudioFlinger {
     mixer: Mixer,
     tracks: HashMap<u32, AudioTrack>,
     patches: Vec<AudioPatch>,
 }
 
-impl Default for AudioFlinger {
-    fn default() -> Self {
-        Self {
-            mixer: Mixer::new(),
-            tracks: HashMap::new(),
-            patches: Vec::new(),
-        }
-    }
-}
-
 /// AudioPolicyService
+#[derive(Default)]
 pub struct AudioPolicyService {
     policies: HashMap<String, AudioPolicy>,
-}
-
-impl Default for AudioPolicyService {
-    fn default() -> Self {
-        Self {
-            policies: HashMap::new(),
-        }
-    }
 }
 
 /// Mixer - low-level audio mixing
 pub struct Mixer {
     // Placeholder for mixer implementation
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Mixer {

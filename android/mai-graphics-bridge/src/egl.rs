@@ -1,15 +1,7 @@
 //! EGL module for MAI Graphics Bridge
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
-
-use crate::{EglConfig, EglContext, GraphicsBridgeConfig, GraphicsBridgeError};
+use tracing::info;
 
 /// EGL Manager for graphics operations
 pub struct EglManager {

@@ -2,11 +2,11 @@
 //!
 //! This trait defines the process-lifecycle contract between `mai-core`'s
 //! application state machine and a concrete Android runtime (e.g.
-//! `mai-android-runtime::AndroidRuntime`). By defining the trait here, `mai-core`
-//! stays free of input/audio bridge dependencies, and `mai-android-runtime` can
+//! a runtime adapter. By defining the trait here, `mai-core`
+//! stays independent of desktop bridge implementations, and the Waydroid adapter can
 //! implement the trait without creating a circular dependency.
 
-use super::{AppId, AppState, MaiError, MaiResult};
+use super::{AppId, MaiResult};
 
 /// Contract for launching and stopping Android applications.
 ///
@@ -33,6 +33,7 @@ pub trait AndroidRuntimeDriver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MaiError;
 
     // A no-op driver to confirm the trait is object-safe and constructible.
     struct NoopDriver;

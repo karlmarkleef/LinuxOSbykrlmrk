@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "profile": "desktop",
+  "selected_option": "option_a_arch_linux_zen",
+  "selected_kernel_package": "linux-zen",
+  "selected_kernel_repo": "extra",
+  "selected_headers_package": "linux-zen-headers",
+  "selected_gpu_dkms_package": "nvidia-open-dkms",
+  "forbidden_conflicting_packages": [
+    "linux",
+    "nvidia-open"
+  ],
+  "expected_boot_kernel_path": "/%INSTALL_DIR%/boot/%ARCH%/vmlinuz-linux-zen",
+  "expected_boot_initramfs_path": "/%INSTALL_DIR%/boot/%ARCH%/initramfs-linux-zen.img",
+  "expected_microcode_paths": [
+    "/%INSTALL_DIR%/boot/intel-ucode.img",
+    "/%INSTALL_DIR%/boot/amd-ucode.img"
+  ],
+  "audited_binary_package": {
+    "package_filename": "linux-zen-7.3.8.zen1-1-x86_64.pkg.tar.zst",
+    "package_version": "7.3.8.zen1-1",
+    "arch": "x86_64",
+    "package_sha256": "ad06bb710cb99c897aa972bbc6e5cd3415ccbeb5771452e9bc1f26d6acc19294",
+    "package_pgp_signer": "Jan Alexander Steffens (heftig) <jan.steffens@gmail.com>",
+    "package_pgp_verified_against": "archlinux-keyring-20261204-1-any.pkg.tar.zst",
+    "vmlinuz_path_in_package": "usr/lib/modules/7.3.8-zen1-1-zen/vmlinuz",
+    "vmlinuz_sha256": "d4f59b6620f25f6eaa5ffc65db5ef7e90e35fbdbe81d5cd2a55cb3852a8ffc56",
+    "extracted_ikconfig_sha256": "95d261b341ada8413c66df92325949e5f694966f0faa707e7f78427bf712cc9c",
+    "ikconfig_matches_gitlab_config_byte_for_byte": true
+  },
+  "audited_upstream_config": {
+    "gitlab_commit": "58b26855",
+    "source_url": "https://gitlab.archlinux.org/archlinux/packaging/packages/linux-zen/-/raw/58b26855/config.x86_64",
+    "pkgbuild_url": "https://gitlab.archlinux.org/archlinux/packaging/packages/linux-zen/-/raw/58b26855/PKGBUILD",
+    "config_sha256": "95d261b341ada8413c66df92325949e5f694966f0faa707e7f78427bf712cc9c",
+    "pkgbuild_sha256": "bd5ceb739f1c9e335a69d9b8350052f54fbe38b9fa0e597936cdbbad3e28d77a",
+    "audited_package_version": "7.3.8.zen1-1",
+    "required_binder_mode": "either_rust_or_c_binder",
+    "rust_binder_runtime_status": "NOT RUNTIME VERIFIED",
+    "verified_symbols": {
+      "CONFIG_ANDROID_BINDER_IPC_RUST": "y",
+      "CONFIG_ANDROID_BINDER_IPC": "not set",
+      "CONFIG_ANDROID_BINDER_DEVICES": "\"\"",
+      "CONFIG_USER_NS": "y",
+      "CONFIG_USER_NS_UNPRIVILEGED": "y",
+      "CONFIG_PSI": "y",
+      "CONFIG_MEMCG": "y",
+      "CONFIG_BRIDGE": "m",
+      "CONFIG_VETH": "m",
+      "CONFIG_SECCOMP": "y",
+      "CONFIG_SECCOMP_FILTER": "y",
+      "CONFIG_EROFS_FS": "m",
+      "CONFIG_EROFS_FS_ZIP": "y",
+      "CONFIG_EROFS_FS_ZIP_LZMA": "y",
+      "CONFIG_SQUASHFS": "m",
+      "CONFIG_SQUASHFS_XZ": "y",
+      "CONFIG_OVERLAY_FS": "m",
+      "CONFIG_DRM_VMWGFX": "m",
+      "CONFIG_DRM_SIMPLEDRM": "y",
+      "CONFIG_SYSFB_SIMPLEFB": "y",
+      "CONFIG_ZEN_INTERACTIVE": "y",
+      "CONFIG_IKCONFIG": "y"
+    }
+  },
+  "evaluated_alternative_option_b": {
+    "name": "leos-m4.18.9d",
+    "kernel_release": "6.6.164-leos-m4.18.9e",
+    "validated_config_path": "kernel/build/m4.18.9d/config.validated",
+    "rejected_reasons": [
+      "Not packaged as a signed Arch .pkg.tar.zst (no PKGBUILD, no mkinitcpio preset, no pacman -Syu updates).",
+      "No packaged kernel headers for DKMS / nvidia-open-dkms.",
+      "CONFIG_PSI is not set (required by modern Android lmkd)."
+    ]
+  },
+  "nvidia_dkms_audit": {
+    "package_filename": "nvidia-open-dkms-620.85.02-1-x86_64.pkg.tar.zst",
+    "package_sha256": "e70c257c8121cef90fc97e155bffc73ac031597cc75157224b31b0f7c70523ef",
+    "modeset_default_compiled_in": true,
+    "fbdev_default_compiled_in": true,
+    "supported_gpu_generations": "NVIDIA Turing (RTX 20xx / GTX 16xx) and newer",
+    "fallback_when_unsupported_or_dkms_fails": "Built-in CONFIG_DRM_SIMPLEDRM=y + CONFIG_SYSFB_SIMPLEFB=y + Mesa/llvmpipe; dkms ALPM hook exits 0 so boot/mkinitcpio is never blocked.",
+    "dkms_build_status": "BUILD VERIFIED",
+    "dkms_build_verification_evidence": {
+      "environment": "Dedicated Arch Linux x86_64 ext4 build environment (builds/arch-build-env/archlinux-x86_64.ext4.img)",
+      "kernel_package": "linux-zen 7.3.8.zen1-1",
+      "headers_package": "linux-zen-headers 7.3.8.zen1-1",
+      "dkms_package": "nvidia-open-dkms 620.85.02-1 (dkms 3.5.1-1, gcc 16.2.1)",
+      "dkms_status_line": "nvidia/620.85.02, 7.3.8-zen1-1-zen, x86_64: installed",
+      "compiled_modules": [
+        "nvidia.ko.zst",
+        "nvidia-drm.ko.zst",
+        "nvidia-modeset.ko.zst",
+        "nvidia-uvm.ko.zst",
+        "nvidia-peermem.ko.zst"
+      ],
+      "mkinitcpio_exit_code": 0,
+      "runtime_gpu_verified": false
+    }
+  },
+  "binderfs_runtime": {
+    "systemd_unit": "os/arch-base/profiles/desktop/airootfs/etc/systemd/system/mark-binderfs.service",
+    "wants_symlink": "os/arch-base/profiles/desktop/airootfs/etc/systemd/system/multi-user.target.wants/mark-binderfs.service",
+    "helper_script": "os/arch-base/profiles/desktop/airootfs/usr/local/bin/mark-binderfs-setup",
+    "mountpoint": "/dev/binderfs",
+    "control_device": "/dev/binderfs/binder-control",
+    "valid_mount_options": ["stats=global", "default"],
+    "invalid_mount_options_forbidden": ["mode="],
+    "static_mknod_forbidden": true,
+    "dynamic_node_allocator": "waydroid (1.6.3-1 BINDER_CTL_ADD _IOWR(98, 1, 264))"
+  }
+}

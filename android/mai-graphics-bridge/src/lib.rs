@@ -6,6 +6,7 @@
 pub mod android_dmabuf;
 pub mod android_listener;
 pub mod android_surface;
+pub use android_surface::AndroidSurface;
 pub mod backend;
 pub mod buffer_sync;
 pub mod dmabuf;
@@ -21,17 +22,15 @@ pub mod wayland_connection;
 pub mod wayland_surface;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
 use mai_window_bridge::DamageRegion;
 
@@ -718,7 +717,6 @@ impl Default for BufferConfig {
     }
 }
 
-/// Buffer usage flags
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct BufferUsage: u32 {
@@ -739,8 +737,9 @@ bitflags::bitflags! {
 }
 
 /// DRM format
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DrmFormat {
+    #[default]
     ARGB8888,
     XRGB8888,
     RGB888,
@@ -757,12 +756,6 @@ pub enum DrmFormat {
     R16,
     RG88,
     RG1616,
-}
-
-impl Default for DrmFormat {
-    fn default() -> Self {
-        DrmFormat::ARGB8888
-    }
 }
 
 impl DrmFormat {
@@ -917,7 +910,6 @@ pub struct EglConfig {
     pub surface_type: EglSurfaceType,
 }
 
-/// EGL renderable type
 bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct EglRenderableType: u32 {
@@ -953,18 +945,13 @@ pub struct GlesContext {
 }
 
 /// GLES version
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum GlesVersion {
     ES2,
+    #[default]
     ES3,
     ES31,
     ES32,
-}
-
-impl Default for GlesVersion {
-    fn default() -> Self {
-        GlesVersion::ES3
-    }
 }
 
 /// GLES config
@@ -1220,5 +1207,269 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(damage, GraphicsBridgeError::ConfigError(_)));
+    }
+}
+
+/// Trait for host-side surface provisioning.
+///
+/// This trait abstracts the Wayland compositor connection and surface
+/// lifecycle management, allowing unit tests to mock the host-side
+/// graphics integration without requiring a live Wayland compositor.
+#[async_trait::async_trait]
+pub trait HostSurfaceProvider: Send + Sync {
+    /// Create a new Wayland surface for an Android application.
+    ///
+    /// Returns a handle to the created surface, or an error if the
+    /// compositor does not support the required protocols.
+    async fn create_surface(
+        &self,
+        app_id: &str,
+        size: Size,
+        format: DrmFormat,
+    ) -> Result<HostSurfaceHandle, GraphicsBridgeError>;
+
+    /// Destroy a previously created surface.
+    async fn destroy_surface(&self, surface_id: u64) -> Result<(), GraphicsBridgeError>;
+
+    /// Submit a DMA-BUF buffer to a surface.
+    async fn submit_buffer(
+        &self,
+        surface_id: u64,
+        buffer: AndroidSurface,
+    ) -> Result<(), GraphicsBridgeError>;
+
+    /// Set the damage region for a surface.
+    async fn set_damage(
+        &self,
+        surface_id: u64,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), GraphicsBridgeError>;
+
+    /// Check if a surface exists.
+    async fn has_surface(&self, surface_id: u64) -> bool;
+
+    /// Get the number of active surfaces.
+    async fn surface_count(&self) -> usize;
+
+    /// Get the Wayland capabilities from the live connection.
+    fn wayland_capabilities(&self) -> Option<crate::graphics_capabilities::WaylandCaps>;
+
+    /// Check if the provider is connected to a Wayland compositor.
+    fn is_connected(&self) -> bool;
+}
+
+/// Opaque handle to a host-managed Wayland surface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostSurfaceHandle {
+    pub surface_id: u64,
+    pub app_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: DrmFormat,
+}
+
+impl HostSurfaceHandle {
+    pub fn new(
+        surface_id: u64,
+        app_id: String,
+        width: u32,
+        height: u32,
+        format: DrmFormat,
+    ) -> Self {
+        Self {
+            surface_id,
+            app_id,
+            width,
+            height,
+            format,
+        }
+    }
+}
+
+/// Mock implementation of HostSurfaceProvider for testing.
+///
+/// This implementation simulates surface lifecycle without requiring
+/// a Wayland compositor. All operations succeed but are tracked
+/// for verification.
+#[derive(Default)]
+pub struct MockHostSurfaceProvider {
+    surfaces:
+        std::sync::Arc<tokio::sync::RwLock<std::collections::HashMap<u64, HostSurfaceHandle>>>,
+    next_surface_id: std::sync::atomic::AtomicU64,
+    connected: std::sync::atomic::AtomicBool,
+}
+
+impl MockHostSurfaceProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_connection(self, connected: bool) -> Self {
+        self.connected
+            .store(connected, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+}
+
+#[async_trait::async_trait]
+impl HostSurfaceProvider for MockHostSurfaceProvider {
+    async fn create_surface(
+        &self,
+        app_id: &str,
+        size: Size,
+        format: DrmFormat,
+    ) -> Result<HostSurfaceHandle, GraphicsBridgeError> {
+        if !self.is_connected() {
+            return Err(GraphicsBridgeError::WaylandConnectionFailed(
+                "mock provider not connected".to_string(),
+            ));
+        }
+
+        let surface_id = self
+            .next_surface_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let handle = HostSurfaceHandle::new(
+            surface_id,
+            app_id.to_string(),
+            size.width,
+            size.height,
+            format,
+        );
+        self.surfaces
+            .write()
+            .await
+            .insert(surface_id, handle.clone());
+        Ok(handle)
+    }
+
+    async fn destroy_surface(&self, surface_id: u64) -> Result<(), GraphicsBridgeError> {
+        self.surfaces.write().await.remove(&surface_id);
+        Ok(())
+    }
+
+    async fn submit_buffer(
+        &self,
+        surface_id: u64,
+        _buffer: AndroidSurface,
+    ) -> Result<(), GraphicsBridgeError> {
+        if !self.surfaces.read().await.contains_key(&surface_id) {
+            return Err(GraphicsBridgeError::ConfigError(format!(
+                "surface {} not found",
+                surface_id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn set_damage(
+        &self,
+        surface_id: u64,
+        _x: i32,
+        _y: i32,
+        _width: i32,
+        _height: i32,
+    ) -> Result<(), GraphicsBridgeError> {
+        if !self.surfaces.read().await.contains_key(&surface_id) {
+            return Err(GraphicsBridgeError::ConfigError(format!(
+                "surface {} not found",
+                surface_id
+            )));
+        }
+        Ok(())
+    }
+
+    async fn has_surface(&self, surface_id: u64) -> bool {
+        self.surfaces.read().await.contains_key(&surface_id)
+    }
+
+    async fn surface_count(&self) -> usize {
+        self.surfaces.read().await.len()
+    }
+
+    fn wayland_capabilities(&self) -> Option<crate::graphics_capabilities::WaylandCaps> {
+        if self.is_connected() {
+            Some(crate::graphics_capabilities::WaylandCaps::mock())
+        } else {
+            None
+        }
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod host_surface_provider_tests {
+
+    use super::*;
+    use crate::DrmFormat;
+    use crate::GraphicsBridgeError;
+    use crate::Size;
+
+    #[tokio::test]
+    async fn mock_provider_creates_and_destroys_surfaces() {
+        let provider = MockHostSurfaceProvider::new().with_connection(true);
+
+        let handle = provider
+            .create_surface("com.test.app", Size::new(800, 600), DrmFormat::ARGB8888)
+            .await
+            .expect("surface creation should succeed");
+
+        assert_eq!(handle.app_id, "com.test.app");
+        assert_eq!(handle.width, 800);
+        assert_eq!(handle.height, 600);
+        assert_eq!(handle.format, DrmFormat::ARGB8888);
+
+        assert!(provider.has_surface(handle.surface_id).await);
+        assert_eq!(provider.surface_count().await, 1);
+
+        provider
+            .destroy_surface(handle.surface_id)
+            .await
+            .expect("destroy should succeed");
+
+        assert!(!provider.has_surface(handle.surface_id).await);
+        assert_eq!(provider.surface_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn mock_provider_rejects_when_disconnected() {
+        let provider = MockHostSurfaceProvider::new().with_connection(false);
+
+        let err = provider
+            .create_surface("com.test.app", Size::new(800, 600), DrmFormat::ARGB8888)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            err,
+            GraphicsBridgeError::WaylandConnectionFailed(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn mock_provider_tracks_surface_damage() {
+        let provider = MockHostSurfaceProvider::new().with_connection(true);
+
+        let handle = provider
+            .create_surface("com.test.app", Size::new(800, 600), DrmFormat::ARGB8888)
+            .await
+            .expect("surface creation should succeed");
+
+        provider
+            .set_damage(handle.surface_id, 10, 20, 100, 200)
+            .await
+            .expect("damage should succeed");
+
+        // Submitting to unknown surface fails
+        let err = provider
+            .set_damage(999_999, 0, 0, 10, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, GraphicsBridgeError::ConfigError(_)));
     }
 }

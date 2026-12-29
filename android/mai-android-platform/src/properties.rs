@@ -3,15 +3,14 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tokio::sync::RwLock;
+use tracing::{error, info};
 
 use super::{AndroidPlatformConfig, AndroidPlatformError};
 
@@ -97,105 +96,7 @@ impl PropertiesManager {
     }
 
     async fn set_default_properties(&self) -> Result<(), AndroidPlatformError> {
-        let mut defaults = HashMap::new();
-        defaults.insert("ro.product.name".to_string(), "Mark Linux".to_string());
-        defaults.insert("ro.product.device".to_string(), "marklinux".to_string());
-        defaults.insert("ro.product.model".to_string(), "Mark Linux".to_string());
-        defaults.insert("ro.product.brand".to_string(), "Mark Linux".to_string());
-        defaults.insert(
-            "ro.product.manufacturer".to_string(),
-            "Mark Linux Project".to_string(),
-        );
-        defaults.insert("ro.build.version.sdk".to_string(), "33".to_string());
-        defaults.insert("ro.build.version.release".to_string(), "14".to_string());
-        defaults.insert("ro.build.version.codename".to_string(), "U".to_string());
-        defaults.insert(
-            "ro.build.version.incremental".to_string(),
-            "201126_021".to_string(),
-        );
-        defaults.insert("ro.build.type".to_string(), "userdebug".to_string());
-        defaults.insert("ro.build.tags".to_string(), "test-keys".to_string());
-        defaults.insert(
-            "ro.build.fingerprint".to_string(),
-            "marklinux/marklinux/generic_x86_64:14/U/201126_021:userdebug/test-keys".to_string(),
-        );
-        defaults.insert(
-            "ro.build.description".to_string(),
-            "generic_x86_64-userdebug 14 U 201126_021 test-keys".to_string(),
-        );
-        defaults.insert("ro.product.cpu.abi".to_string(), "x86_64".to_string());
-        defaults.insert(
-            "ro.product.cpu.abilist".to_string(),
-            "x86_64,arm64-v8a,armeabi-v7a,armeabi".to_string(),
-        );
-        defaults.insert(
-            "ro.product.cpu.abilist32".to_string(),
-            "x86,armeabi-v7a,armeabi".to_string(),
-        );
-        defaults.insert(
-            "ro.product.cpu.abilist64".to_string(),
-            "x86_64,arm64-v8a".to_string(),
-        );
-        defaults.insert("ro.hardware".to_string(), "marklinux".to_string());
-        defaults.insert("ro.revision".to_string(), "0".to_string());
-        defaults.insert("ro.bootimage.build.date.utc".to_string(), "0".to_string());
-        defaults.insert("ro.build.date.utc".to_string(), "0".to_string());
-        defaults.insert("ro.bootloader".to_string(), "unknown".to_string());
-        defaults.insert("ro.hardware".to_string(), "marklinux".to_string());
-        defaults.insert(
-            "ro.hardware.audio.primary".to_string(),
-            "marklinux".to_string(),
-        );
-        defaults.insert("ro.hardware.camera".to_string(), "marklinux".to_string());
-        defaults.insert("ro.hardware.gps".to_string(), "marklinux".to_string());
-        defaults.insert("ro.hardware.sensors".to_string(), "marklinux".to_string());
-        defaults.insert("ro.hardware.vibrator".to_string(), "marklinux".to_string());
-        defaults.insert("ro.kernel.qemu".to_string(), "0".to_string());
-        defaults.insert("ro.kernel.qemu.gles".to_string(), "0".to_string());
-        defaults.insert("ro.zygote".to_string(), "zygote64_32".to_string());
-        defaults.insert("dalvik.vm.heapsize".to_string(), "512m".to_string());
-        defaults.insert("dalvik.vm.heapstartsize".to_string(), "16m".to_string());
-        defaults.insert("dalvik.vm.heapgrowthlimit".to_string(), "256m".to_string());
-        defaults.insert(
-            "dalvik.vm.heaptargetutilization".to_string(),
-            "0.75".to_string(),
-        );
-        defaults.insert("dalvik.vm.heapminfree".to_string(), "4m".to_string());
-        defaults.insert("dalvik.vm.heapmaxfree".to_string(), "8m".to_string());
-        defaults.insert("ro.opengles.version".to_string(), "196610".to_string());
-        defaults.insert("ro.sf.lcd_density".to_string(), "320".to_string());
-        defaults.insert(
-            "ro.sf.disable_triple_buffering".to_string(),
-            "false".to_string(),
-        );
-        defaults.insert("debug.egl.hw".to_string(), "1".to_string());
-        defaults.insert("debug.egl.profiler".to_string(), "0".to_string());
-        defaults.insert("debug.hwui.renderer".to_string(), "skiagl".to_string());
-        defaults.insert("debug.hwui.use_buffer_age".to_string(), "true".to_string());
-        defaults.insert(
-            "debug.hwui.render_dirty_regions".to_string(),
-            "false".to_string(),
-        );
-        defaults.insert("debug.sf.disable_backpressure".to_string(), "1".to_string());
-        defaults.insert("debug.sf.enable_hwc_vds".to_string(), "1".to_string());
-        defaults.insert(
-            "debug.sf.early_phase_offset_ns".to_string(),
-            "500000".to_string(),
-        );
-        defaults.insert(
-            "debug.sf.early_app_phase_offset_ns".to_string(),
-            "500000".to_string(),
-        );
-        defaults.insert(
-            "debug.sf.early_gl_phase_offset_ns".to_string(),
-            "3000000".to_string(),
-        );
-        defaults.insert(
-            "debug.sf.early_gl_app_phase_offset_ns".to_string(),
-            "15000000".to_string(),
-        );
-
-        for (key, value) in defaults {
+        for (key, value) in default_android_properties() {
             self.set_property(&key, value).await?;
         }
 
@@ -373,5 +274,142 @@ impl PropertiesManager {
         }
 
         result
+    }
+}
+
+/// Static default Android 13 (SDK 33) x86_64/x86 system properties.
+pub fn default_android_properties() -> HashMap<String, String> {
+    let mut defaults = HashMap::new();
+    defaults.insert("ro.product.name".to_string(), "Mark Linux".to_string());
+    defaults.insert("ro.product.device".to_string(), "marklinux".to_string());
+    defaults.insert("ro.product.model".to_string(), "Mark Linux".to_string());
+    defaults.insert("ro.product.brand".to_string(), "Mark Linux".to_string());
+    defaults.insert(
+        "ro.product.manufacturer".to_string(),
+        "Mark Linux Project".to_string(),
+    );
+    defaults.insert("ro.build.version.sdk".to_string(), "33".to_string());
+    defaults.insert("ro.build.version.release".to_string(), "13".to_string());
+    defaults.insert("ro.build.version.codename".to_string(), "REL".to_string());
+    defaults.insert(
+        "ro.build.version.incremental".to_string(),
+        "201126_021".to_string(),
+    );
+    defaults.insert("ro.build.type".to_string(), "userdebug".to_string());
+    defaults.insert("ro.build.tags".to_string(), "test-keys".to_string());
+    defaults.insert(
+        "ro.build.fingerprint".to_string(),
+        "marklinux/marklinux/generic_x86_64:13/REL/201126_021:userdebug/test-keys".to_string(),
+    );
+    defaults.insert(
+        "ro.build.description".to_string(),
+        "generic_x86_64-userdebug 13 REL 201126_021 test-keys".to_string(),
+    );
+    defaults.insert("ro.product.cpu.abi".to_string(), "x86_64".to_string());
+    defaults.insert(
+        "ro.product.cpu.abilist".to_string(),
+        "x86_64,x86".to_string(),
+    );
+    defaults.insert("ro.product.cpu.abilist32".to_string(), "x86".to_string());
+    defaults.insert("ro.product.cpu.abilist64".to_string(), "x86_64".to_string());
+    defaults.insert("ro.hardware".to_string(), "marklinux".to_string());
+    defaults.insert("ro.revision".to_string(), "0".to_string());
+    defaults.insert("ro.bootimage.build.date.utc".to_string(), "0".to_string());
+    defaults.insert("ro.build.date.utc".to_string(), "0".to_string());
+    defaults.insert("ro.bootloader".to_string(), "unknown".to_string());
+    defaults.insert(
+        "ro.hardware.audio.primary".to_string(),
+        "marklinux".to_string(),
+    );
+    defaults.insert("ro.hardware.camera".to_string(), "marklinux".to_string());
+    defaults.insert("ro.hardware.gps".to_string(), "marklinux".to_string());
+    defaults.insert("ro.hardware.sensors".to_string(), "marklinux".to_string());
+    defaults.insert("ro.hardware.vibrator".to_string(), "marklinux".to_string());
+    defaults.insert("ro.kernel.qemu".to_string(), "0".to_string());
+    defaults.insert("ro.kernel.qemu.gles".to_string(), "0".to_string());
+    defaults.insert("ro.zygote".to_string(), "zygote64_32".to_string());
+    defaults.insert("dalvik.vm.heapsize".to_string(), "512m".to_string());
+    defaults.insert("dalvik.vm.heapstartsize".to_string(), "16m".to_string());
+    defaults.insert("dalvik.vm.heapgrowthlimit".to_string(), "256m".to_string());
+    defaults.insert(
+        "dalvik.vm.heaptargetutilization".to_string(),
+        "0.75".to_string(),
+    );
+    defaults.insert("dalvik.vm.heapminfree".to_string(), "4m".to_string());
+    defaults.insert("dalvik.vm.heapmaxfree".to_string(), "8m".to_string());
+    defaults.insert("ro.opengles.version".to_string(), "196610".to_string());
+    defaults.insert("ro.sf.lcd_density".to_string(), "320".to_string());
+    defaults.insert(
+        "ro.sf.disable_triple_buffering".to_string(),
+        "false".to_string(),
+    );
+    defaults.insert("debug.egl.hw".to_string(), "1".to_string());
+    defaults.insert("debug.egl.profiler".to_string(), "0".to_string());
+    defaults.insert("debug.hwui.renderer".to_string(), "skiagl".to_string());
+    defaults.insert("debug.hwui.use_buffer_age".to_string(), "true".to_string());
+    defaults.insert(
+        "debug.hwui.render_dirty_regions".to_string(),
+        "false".to_string(),
+    );
+    defaults.insert("debug.sf.disable_backpressure".to_string(), "1".to_string());
+    defaults.insert("debug.sf.enable_hwc_vds".to_string(), "1".to_string());
+    defaults.insert(
+        "debug.sf.early_phase_offset_ns".to_string(),
+        "500000".to_string(),
+    );
+    defaults.insert(
+        "debug.sf.early_app_phase_offset_ns".to_string(),
+        "500000".to_string(),
+    );
+    defaults.insert(
+        "debug.sf.early_gl_phase_offset_ns".to_string(),
+        "3000000".to_string(),
+    );
+    defaults.insert(
+        "debug.sf.early_gl_app_phase_offset_ns".to_string(),
+        "15000000".to_string(),
+    );
+    defaults
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_properties_match_android_13_sdk_33_x86_64_x86() {
+        let props = default_android_properties();
+        assert_eq!(
+            props.get("ro.build.version.sdk").map(String::as_str),
+            Some("33")
+        );
+        assert_eq!(
+            props.get("ro.build.version.release").map(String::as_str),
+            Some("13")
+        );
+        assert_eq!(
+            props.get("ro.build.version.codename").map(String::as_str),
+            Some("REL")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abi").map(String::as_str),
+            Some("x86_64")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abilist").map(String::as_str),
+            Some("x86_64,x86")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abilist32").map(String::as_str),
+            Some("x86")
+        );
+        assert_eq!(
+            props.get("ro.product.cpu.abilist64").map(String::as_str),
+            Some("x86_64")
+        );
+        let fingerprint = props.get("ro.build.fingerprint").expect("fingerprint");
+        assert!(fingerprint.contains(":13/REL/"));
+        let description = props.get("ro.build.description").expect("description");
+        assert!(description.contains(" 13 REL "));
     }
 }

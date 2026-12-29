@@ -42,10 +42,10 @@ use pipewire::context::ContextRc;
 use pipewire::core::CoreRc;
 use pipewire::properties::PropertiesBox;
 use pipewire::registry::{self, RegistryRc};
-use pipewire::stream::{self, Stream, StreamFlags, StreamListener, StreamRc};
+use pipewire::stream::{Stream, StreamFlags, StreamListener, StreamRc};
 use pipewire::thread_loop::ThreadLoopRc;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
@@ -193,7 +193,7 @@ impl PipeWireBackend {
         stream_props.insert("media.class", media_class);
         stream_props.insert("node.name", "mai-android-audio");
         if let Some(device) = &resolved_device {
-            let _ = stream_props.insert("device.name", device.name.as_str());
+            stream_props.insert("device.name", device.name.as_str());
         }
 
         let stream =
@@ -207,11 +207,7 @@ impl PipeWireBackend {
             .as_ref()
             .map(|d| d.id.clone())
             .unwrap_or_default();
-        let state = Arc::new(StreamEntryState::new(
-            format.clone(),
-            direction,
-            device_id_str,
-        ));
+        let state = Arc::new(StreamEntryState::new(format, direction, device_id_str));
         let state_clone = state.clone();
         let listener = stream
             .add_local_listener::<()>()
@@ -346,7 +342,7 @@ impl PipeWireBackend {
     /// connected, so resume can quickly reactivate it. Stream resources are
     /// preserved during pause.
     pub async fn pause_stream(&self, stream_id: Uuid) -> AudioBridgeResult<()> {
-        let (state, stream) = {
+        let (_state, stream) = {
             let guard = self.streams.read().unwrap();
             let entry = guard.get(&stream_id).ok_or_else(|| {
                 AudioBridgeError::DeviceNotFound(format!("stream {stream_id} not found"))
@@ -430,7 +426,7 @@ impl PipeWireBackend {
         let _guard = self.thread_loop.lock();
         let entry = self.streams.write().unwrap().remove(&stream_id);
         match entry {
-            Some(mut entry) => {
+            Some(entry) => {
                 // Best-effort disconnect before the StreamRc is dropped.
                 let _ = entry.stream.disconnect();
                 Ok(())
@@ -574,7 +570,7 @@ impl AudioBackend for PipeWireBackend {
 impl Drop for PipeWireBackend {
     fn drop(&mut self) {
         // Stop the loop thread before destroying loop-associated objects.
-        let _ = self.thread_loop.stop();
+        self.thread_loop.stop();
         // `ThreadLoopRc`, `ContextRc`, `CoreRc`, `RegistryRc` and the retained
         // `StreamRc` instances are dropped here, which destroys the underlying
         // PipeWire objects.
@@ -764,44 +760,37 @@ fn process_io_changed(stream: &Stream, state: &StreamEntryState) {
 ///
 /// `source` is the input PCM data, `dest` is the output buffer (must be at
 /// least as long as `source`). Only `F32LE` and `S16LE` formats have volume
-/// applied; other formats are copied without gain adjustment.
-///
-/// # Safety
-///
-/// This function casts byte slices to `f32` or `i16` slices based on the
-/// known `SampleFormat`. The caller must ensure `source.len()` is a multiple
-/// of the sample size for the given format.
+/// applied; other formats are copied without gain adjustment. Any trailing
+/// partial sample bytes (when the slice length is not a multiple of the sample
+/// width) are copied unchanged.
 fn apply_volume_gain(dest: &mut [u8], source: &[u8], format: SampleFormat, volume: f32) {
     let to_copy = source.len().min(dest.len());
     match format {
         SampleFormat::F32LE => {
-            // Safety: source and dest are byte slices whose lengths are
-            // multiples of 4 (F32LE sample size). Casting to f32 slices is
-            // sound because the data was produced as F32LE PCM.
-            let src_samples = unsafe {
-                std::slice::from_raw_parts(source.as_ptr() as *const f32, source.len() / 4)
-            };
-            let dst_samples = unsafe {
-                std::slice::from_raw_parts_mut(dest.as_mut_ptr() as *mut f32, dest.len() / 4)
-            };
-            let n = src_samples.len().min(dst_samples.len());
-            for i in 0..n {
-                dst_samples[i] = src_samples[i] * volume;
+            let src_chunks = source[..to_copy].chunks_exact(4);
+            let src_rem = src_chunks.remainder();
+            let mut dst_chunks = dest[..to_copy].chunks_exact_mut(4);
+            for (dst_chunk, src_chunk) in dst_chunks.by_ref().zip(src_chunks) {
+                let sample =
+                    f32::from_le_bytes([src_chunk[0], src_chunk[1], src_chunk[2], src_chunk[3]]);
+                dst_chunk.copy_from_slice(&(sample * volume).to_le_bytes());
+            }
+            if !src_rem.is_empty() {
+                dst_chunks.into_remainder().copy_from_slice(src_rem);
             }
         }
         SampleFormat::S16LE => {
-            // Safety: source and dest are byte slices whose lengths are
-            // multiples of 2 (S16LE sample size). Casting to i16 slices is
-            // sound because the data was produced as S16LE PCM.
-            let src_samples = unsafe {
-                std::slice::from_raw_parts(source.as_ptr() as *const i16, source.len() / 2)
-            };
-            let dst_samples = unsafe {
-                std::slice::from_raw_parts_mut(dest.as_mut_ptr() as *mut i16, dest.len() / 2)
-            };
-            let n = src_samples.len().min(dst_samples.len());
-            for i in 0..n {
-                dst_samples[i] = ((src_samples[i] as f32) * volume) as i16;
+            let src_chunks = source[..to_copy].chunks_exact(2);
+            let src_rem = src_chunks.remainder();
+            let mut dst_chunks = dest[..to_copy].chunks_exact_mut(2);
+            for (dst_chunk, src_chunk) in dst_chunks.by_ref().zip(src_chunks) {
+                let sample = i16::from_le_bytes([src_chunk[0], src_chunk[1]]);
+                let scaled =
+                    ((sample as f32) * volume).clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                dst_chunk.copy_from_slice(&scaled.to_le_bytes());
+            }
+            if !src_rem.is_empty() {
+                dst_chunks.into_remainder().copy_from_slice(src_rem);
             }
         }
         _ => {
@@ -814,6 +803,79 @@ fn apply_volume_gain(dest: &mut [u8], source: &[u8], format: SampleFormat, volum
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_volume_gain_f32le_handles_unaligned_buffers() {
+        let samples = [1.0_f32, -0.5_f32, 0.25_f32];
+        // Prefix by 1 byte so both source and destination sub-slices are
+        // intentionally misaligned for 4-byte f32 reads/writes.
+        let mut src_backing = vec![0xAA_u8];
+        for sample in samples {
+            src_backing.extend_from_slice(&sample.to_le_bytes());
+        }
+        src_backing.push(0x55); // trailing partial sample byte
+        let mut dst_backing = vec![0x00_u8; src_backing.len()];
+
+        apply_volume_gain(
+            &mut dst_backing[1..],
+            &src_backing[1..],
+            SampleFormat::F32LE,
+            0.5,
+        );
+
+        let dst = &dst_backing[1..];
+        let out: Vec<f32> = dst
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(out, vec![0.5_f32, -0.25_f32, 0.125_f32]);
+        assert_eq!(dst[dst.len() - 1], 0x55);
+    }
+
+    #[test]
+    fn apply_volume_gain_s16le_handles_unaligned_buffers_and_clamps() {
+        let samples = [1000_i16, -2000_i16, i16::MAX, i16::MIN];
+        // Prefix by 1 byte so both source and destination sub-slices are
+        // intentionally misaligned for 2-byte i16 reads/writes.
+        let mut src_backing = vec![0xAA_u8];
+        for sample in samples {
+            src_backing.extend_from_slice(&sample.to_le_bytes());
+        }
+        src_backing.push(0x33); // trailing partial sample byte
+        let mut dst_backing = vec![0x00_u8; src_backing.len()];
+
+        apply_volume_gain(
+            &mut dst_backing[1..],
+            &src_backing[1..],
+            SampleFormat::S16LE,
+            0.5,
+        );
+
+        let dst = &dst_backing[1..];
+        let out: Vec<i16> = dst
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(out, vec![500_i16, -1000_i16, 16383_i16, -16384_i16]);
+        assert_eq!(dst[dst.len() - 1], 0x33);
+
+        // Verify gain > 1.0 clamps instead of wrapping.
+        let mut clamp_dst = vec![0_u8; 4];
+        let mut clamp_src = Vec::new();
+        clamp_src.extend_from_slice(&i16::MAX.to_le_bytes());
+        clamp_src.extend_from_slice(&i16::MIN.to_le_bytes());
+        apply_volume_gain(&mut clamp_dst, &clamp_src, SampleFormat::S16LE, 2.0);
+        assert_eq!(i16::from_le_bytes([clamp_dst[0], clamp_dst[1]]), i16::MAX);
+        assert_eq!(i16::from_le_bytes([clamp_dst[2], clamp_dst[3]]), i16::MIN);
+    }
+
+    #[test]
+    fn apply_volume_gain_other_formats_copies_raw_bytes() {
+        let src = [10_u8, 20, 30, 40, 50];
+        let mut dst = [0_u8; 5];
+        apply_volume_gain(&mut dst, &src, SampleFormat::U8, 0.25);
+        assert_eq!(dst, src);
+    }
 
     #[test]
     fn sample_format_to_spa_mapping() {

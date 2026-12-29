@@ -7,17 +7,14 @@ pub mod android_clipboard;
 pub mod sync;
 pub mod wayland_clipboard;
 
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tracing::{error, info, warn};
 
 /// Result type for clipboard bridge operations
 pub type ClipboardBridgeResult<T> = Result<T, ClipboardBridgeError>;
@@ -315,32 +312,22 @@ pub struct SyncManager {
 }
 
 /// Synchronization direction
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SyncDirection {
+    #[default]
     Bidirectional,
     WaylandToAndroid,
     AndroidToWayland,
 }
 
-impl Default for SyncDirection {
-    fn default() -> Self {
-        SyncDirection::Bidirectional
-    }
-}
-
 /// Conflict resolution strategy
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ConflictResolution {
     WaylandWins,
     AndroidWins,
+    #[default]
     NewestWins,
     Manual,
-}
-
-impl Default for ConflictResolution {
-    fn default() -> Self {
-        ConflictResolution::NewestWins
-    }
 }
 
 /// Synchronization configuration

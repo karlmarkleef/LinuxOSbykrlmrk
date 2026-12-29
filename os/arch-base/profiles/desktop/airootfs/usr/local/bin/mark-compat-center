@@ -30,7 +30,13 @@ $MCP_WINE_STAGING && WINE_STATUS="Wine Staging $(wine-staging --version 2>/dev/n
 $MCP_WINE && ! $MCP_WINE_STAGING && WINE_STATUS="Wine $(wine --version 2>/dev/null | head -1 || echo '')"
 
 ANDROID_STATUS="Not installed"
-$MCP_ANDROID && ANDROID_STATUS="Waydroid $(waydroid status 2>/dev/null | grep -i 'session' || echo 'installed')"
+if $MCP_ANDROID; then
+  if _has mai-package-service && mai-package-service status >/dev/null 2>&1; then
+    ANDROID_STATUS="MAI service active (Waydroid)"
+  else
+    ANDROID_STATUS="Waydroid installed (MAI on-demand)"
+  fi
+fi
 
 # --- Tab selection ---
 TAB="${1:-}"
@@ -130,42 +136,40 @@ case "$TAB" in
 
   "android-apps")
     if ! $MCP_ANDROID; then
-      zenity --warning --title="Android Apps" \
-        --text="Waydroid not installed.\n\nInstall:\n  sudo pacman -S waydroid\n  sudo waydroid init -s GAPPS\n\nThen run this again." \
-        --width=400 2>/dev/null
+      zenity --warning --no-markup --title="Android Apps" \
+        --text="Waydroid is not installed.\n\nTo enable Android apps (AOSP userspace over LXC):\n  sudo pacman -S waydroid\n  sudo waydroid init\n\nThen run this again." \
+        --width=420 2>/dev/null
       exit 0
     fi
 
     ACTION=$(zenity --list \
-      --title="Android Applications" \
+      --title="Android Applications (MAI)" \
       --column="Action" --column="Description" \
-      --height=300 --width=500 \
-      "install-apk"  "Install an APK file" \
-      "open-android" "Open Android launcher" \
-      "list-apps"    "Show installed Android apps" \
-      "android-mgr"  "Manage Android subsystem" \
+      --height=320 --width=520 \
+      "install-apk"  "Review and install a standalone APK file" \
+      "update-apk"   "Review and update an installed APK file" \
+      "open-android" "Open Android launcher via MAI" \
+      "list-apps"    "Show installed Android apps (Android PM)" \
+      "diagnostics"  "View MAI service and runtime diagnostics" \
       2>/dev/null) || exit 0
 
     case "$ACTION" in
       "install-apk")
         APK=$(zenity --file-selection \
-          --title="Select APK file" \
+          --title="Select standalone APK file" \
           --file-filter="Android packages | *.apk" \
           2>/dev/null) || exit 0
         [[ -z "$APK" ]] && exit 0
-
-        if _has mark-apk-inspect; then
-          APK_INFO=$(mark-apk-inspect "$APK" 2>/dev/null || echo '{"valid_apk":false}')
-          ABIS=$(echo "$APK_INFO" | python3 -c "import sys,json; d=json.load(sys.stdin); print(', '.join(d.get('supported_abis',[])) or 'unknown')" 2>/dev/null || echo "unknown")
-          TRANS=$(echo "$APK_INFO" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('needs_arm_translation',False))" 2>/dev/null || echo "False")
-
-          zenity --question \
-            --title="Install APK — $(basename "$APK")" \
-            --text="ABIs: ${ABIS}\nNeeds ARM translation: ${TRANS}\n\nInstall this app?" \
-            --width=380 2>/dev/null || exit 0
-        fi
-
         exec mark-apk install "$APK"
+        ;;
+
+      "update-apk")
+        APK=$(zenity --file-selection \
+          --title="Select standalone APK update" \
+          --file-filter="Android packages | *.apk" \
+          2>/dev/null) || exit 0
+        [[ -z "$APK" ]] && exit 0
+        exec mark-apk update "$APK"
         ;;
 
       "open-android")
@@ -173,13 +177,15 @@ case "$TAB" in
         ;;
 
       "list-apps")
-        APPS=$(waydroid app list 2>/dev/null || echo "Cannot list apps — is Waydroid running?")
-        zenity --info --title="Installed Android Apps" --text="$APPS" \
-          --width=500 --height=300 2>/dev/null
+        APPS=$(mark-apk list 2>&1 || true)
+        zenity --info --no-markup --title="Installed Android Apps (MAI)" --text="$APPS" \
+          --width=600 --height=360 2>/dev/null
         ;;
 
-      "android-mgr")
-        exec mark-android-manager status
+      "diagnostics")
+        DIAG=$(mark-apk diagnostics 2>&1 || true)
+        zenity --info --no-markup --title="MAI Service Diagnostics" --text="$DIAG" \
+          --width=640 --height=400 2>/dev/null
         ;;
     esac
     ;;

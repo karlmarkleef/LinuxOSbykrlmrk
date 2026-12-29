@@ -2,20 +2,18 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::AtomicU64;
+use std::time::SystemTime;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
-use uuid::Uuid;
 
 use super::{
-    AndroidSurface, DamageRegion, Position, Size, SurfaceConfig, SurfaceId, Transform,
-    WindowBridgeError, WindowId, hyprland_ipc::HyprlandEvent, hyprland_ipc::HyprlandIPC,
-    hyprland_ipc::dispatch_command,
+    Position, Size, SurfaceConfig, SurfaceId, WindowId, hyprland_ipc::HyprlandEvent,
+    hyprland_ipc::HyprlandIPC, hyprland_ipc::dispatch_command,
 };
 
 /// Window Manager - manages Android app windows in Hyprland
@@ -126,22 +124,23 @@ impl WindowManager {
         // If we have an IPC connection, subscribe to window events to track
         // Hyprland window addresses.
         if let Some(ipc) = self.hyprland_ipc.read().await.as_ref() {
-            let window_id_clone = window_id;
-            let app_id_clone = app_id.to_string();
-            let addresses = self.window_addresses.clone();
             let ipc_clone = ipc.clone();
 
             tokio::spawn(async move {
-                let _ = ipc_clone.subscribe("window", move |event| {
-                    if let super::hyprland_ipc::HyprlandEvent::WindowOpen { address, .. } = event {
-                        // In a real implementation, we'd match the Wayland surface
-                        // to the Hyprland window address here. For now, log it.
-                        debug!("Hyprland window event: address={address}");
-                        let _ = addresses;
-                        let _ = window_id_clone;
-                        let _ = app_id_clone;
-                    }
-                });
+                // `HyprlandIPC::subscribe` is async: it must be awaited
+                // so the subscription command is actually sent.
+                if let Err(error) = ipc_clone
+                    .subscribe("window", move |event| {
+                        if let HyprlandEvent::WindowOpen { address, .. } = event {
+                            // In a real implementation, we'd match the Wayland surface
+                            // to the Hyprland window address here. For now, log it.
+                            debug!("Hyprland window event: address={address}");
+                        }
+                    })
+                    .await
+                {
+                    warn!("Hyprland window subscription failed: {error}");
+                }
             });
         }
 
@@ -169,17 +168,17 @@ impl WindowManager {
         }
 
         // Dispatch Hyprland movewindow command if we have an address.
-        if let Some(ipc) = self.hyprland_ipc.read().await.as_ref() {
-            if let Some(addr) = self.window_addresses.read().await.get(&window_id) {
-                let _ = dispatch_command(
-                    ipc,
-                    &format!(
-                        "movewindow address:{addr} exact {} {}",
-                        position.x, position.y
-                    ),
-                )
-                .await;
-            }
+        if let Some(ipc) = self.hyprland_ipc.read().await.as_ref()
+            && let Some(addr) = self.window_addresses.read().await.get(&window_id)
+        {
+            let _ = dispatch_command(
+                ipc,
+                &format!(
+                    "movewindow address:{addr} exact {} {}",
+                    position.x, position.y
+                ),
+            )
+            .await;
         }
 
         Ok(())
@@ -211,11 +210,11 @@ impl WindowManager {
         }
 
         // Dispatch Hyprland fullscreen command if we have an address.
-        if let Some(ipc) = self.hyprland_ipc.read().await.as_ref() {
-            if let Some(addr) = self.window_addresses.read().await.get(&window_id) {
-                let toggle = if fullscreen { "1" } else { "0" };
-                let _ = dispatch_command(ipc, &format!("fullscreen address:{addr} {toggle}")).await;
-            }
+        if let Some(ipc) = self.hyprland_ipc.read().await.as_ref()
+            && let Some(addr) = self.window_addresses.read().await.get(&window_id)
+        {
+            let toggle = if fullscreen { "1" } else { "0" };
+            let _ = dispatch_command(ipc, &format!("fullscreen address:{addr} {toggle}")).await;
         }
 
         Ok(())
@@ -241,10 +240,10 @@ impl WindowManager {
             self.window_addresses.write().await.remove(&window_id);
 
             // Dispatch Hyprland kill command if we have an address.
-            if let Some(ipc) = self.hyprland_ipc.read().await.as_ref() {
-                if let Some(addr) = self.window_addresses.read().await.get(&window_id) {
-                    let _ = dispatch_command(ipc, &format!("killwindow address:{addr}")).await;
-                }
+            if let Some(ipc) = self.hyprland_ipc.read().await.as_ref()
+                && let Some(addr) = self.window_addresses.read().await.get(&window_id)
+            {
+                let _ = dispatch_command(ipc, &format!("killwindow address:{addr}")).await;
             }
         }
         Ok(())
@@ -270,10 +269,10 @@ impl WindowManager {
         }
 
         // Dispatch Hyprland focus command if we have an address.
-        if let Some(ipc) = self.hyprland_ipc.read().await.as_ref() {
-            if let Some(addr) = self.window_addresses.read().await.get(&window_id) {
-                let _ = dispatch_command(ipc, &format!("focuswindow address:{addr}")).await;
-            }
+        if let Some(ipc) = self.hyprland_ipc.read().await.as_ref()
+            && let Some(addr) = self.window_addresses.read().await.get(&window_id)
+        {
+            let _ = dispatch_command(ipc, &format!("focuswindow address:{addr}")).await;
         }
 
         Ok(())

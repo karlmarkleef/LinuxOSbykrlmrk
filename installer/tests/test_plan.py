@@ -41,7 +41,12 @@ class InstallPlanTests(unittest.TestCase):
 
     def test_builds_explicit_plan_only_without_credentials(self) -> None:
         plan = build_plan(self.payload, self.zoneinfo)
+        expected_version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        expected_build = (ROOT / "BUILD_ID").read_text(encoding="utf-8").strip()
         self.assertEqual(plan["mode"], "plan-only")
+        self.assertEqual(plan["system"]["name"], "Mark Linux")
+        self.assertEqual(plan["system"]["version"], expected_version)
+        self.assertEqual(plan["system"]["build"], expected_build)
         self.assertEqual(plan["target"]["planned_action"], "erase-selected-disk-and-install")
         self.assertEqual(plan["target"]["device_path"], "/dev/nvme0n1")
         self.assertEqual(plan["desktop"]["performance_profile"], "Balanced")
@@ -123,6 +128,34 @@ class InstallPlanTests(unittest.TestCase):
 
         run.side_effect = FileNotFoundError
         self.assertEqual(gui.detect_recommended_profile(), "Balanced")
+
+    def test_scenario_06_gui_progress_parser_handles_percent_and_message(self) -> None:
+        self.assertEqual(
+            gui.parse_progress_line("45% Copying system files..."),
+            ["45", "# Copying system files..."],
+        )
+        self.assertEqual(
+            gui.parse_progress_line("100% Installation finished"),
+            ["100", "# Installation finished"],
+        )
+        self.assertEqual(gui.parse_progress_line("0% Starting"), ["0", "# Starting"])
+        self.assertEqual(gui.parse_progress_line("150% Clamped"), ["100", "# Clamped"])
+        self.assertEqual(gui.parse_progress_line("# Legacy comment"), ["# Legacy comment"])
+        self.assertEqual(gui.parse_progress_line("72"), ["72"])
+        self.assertEqual(gui.parse_progress_line("   "), [])
+
+    @patch("gui.install_backend.detect_live_medium_disks", return_value=["/dev/sdb", "/dev/sdc"])
+    @patch("gui.subprocess.run")
+    def test_scenario_06_gui_eligible_disks_filters_live_medium_disks(self, run, _mock_live) -> None:
+        run.return_value.stdout = json.dumps({
+            "blockdevices": [
+                {"path": "/dev/sda", "size": 100_000_000_000, "model": "Target SSD", "type": "disk", "ro": False},
+                {"path": "/dev/sdb", "size": 64_000_000_000, "model": "Live USB 1", "type": "disk", "ro": False},
+                {"path": "/dev/sdc", "size": 64_000_000_000, "model": "Live USB 2", "type": "disk", "ro": False},
+            ]
+        })
+        disks = gui.eligible_disks()
+        self.assertEqual([disk["path"] for disk in disks], ["/dev/sda"])
 
 
 if __name__ == "__main__":

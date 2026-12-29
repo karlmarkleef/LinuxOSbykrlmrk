@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Read-only hardware readiness validator for Mark Linux / MAI."""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import pathlib
+import platform
+import shutil
+import subprocess
+import sys
+
+REQUIRED_ARM_BRIDGE_CPU_FLAGS = ("ssse3", "sse4_1", "sse4_2", "popcnt")
+REQUIRED_LIBNDK_ARM32_CPU_FLAGS = ("movbe",)
+OPTIONAL_ARM_BRIDGE_CPU_FLAGS = (
+    "avx",
+    "avx2",
+    "fma",
+    "f16c",
+    "bmi1",
+    "bmi2",
+    "aes",
+    "pclmulqdq",
+    "sha_ni",
+    "abm",
+    "lzcnt",
+)
+
+
+def _read_first(path: str) -> str:
+    p = pathlib.Path(path)
+    try:
+        return p.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def _run(argv: list[str], timeout: float) -> tuple[int, str]:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return r.returncode, (r.stdout or r.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, str(exc)
+
+
+def _inspect_cpuinfo(cpuinfo_path: str = "/proc/cpuinfo") -> dict:
+    text = _read_first(cpuinfo_path)
+    vendor = ""
+    model_name = ""
+    cpu_family: int | None = None
+    flags_set: set[str] = set()
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k = key.strip().lower()
+        v = val.strip()
+        if not vendor and k in ("vendor_id", "cpu implementer"):
+            vendor = v
+        elif not model_name and k in ("model name", "hardware"):
+            model_name = v
+        elif cpu_family is None and k == "cpu family":
+            try:
+                cpu_family = int(v)
+            except ValueError:
+                pass
+        elif not flags_set and k in ("flags", "features"):
+            flags_set = {tok.strip().lower() for tok in v.split() if tok.strip()}
+        if vendor and model_name and cpu_family is not None and flags_set:
+            break
+
+    missing_flags = [f for f in REQUIRED_ARM_BRIDGE_CPU_FLAGS if f not in flags_set]
+    missing_libndk_arm32_flags = [
+        f for f in (*REQUIRED_ARM_BRIDGE_CPU_FLAGS, *REQUIRED_LIBNDK_ARM32_CPU_FLAGS)
+        if f not in flags_set
+    ]
+    has_bmi2 = "bmi2" in flags_set
+    is_amd = vendor == "AuthenticAMD"
+    teto_fast_bmi2 = bool(
+        has_bmi2 and (not is_amd or (cpu_family is not None and cpu_family >= 25))
+    )
+    optional_flags = {f: (f in flags_set) for f in OPTIONAL_ARM_BRIDGE_CPU_FLAGS}
+    return {
+        "vendor": vendor or "unknown",
+        "vendor_id": vendor or "unknown",
+        "model_name": model_name or "unknown",
+        "cpu_family": cpu_family,
+        "hypervisor": "hypervisor" in flags_set,
+        "ssse3": "ssse3" in flags_set,
+        "sse4_1": "sse4_1" in flags_set,
+        "sse4_2": "sse4_2" in flags_set,
+        "popcnt": "popcnt" in flags_set,
+        "movbe": "movbe" in flags_set,
+        **optional_flags,
+        "teto_fast_bmi2": teto_fast_bmi2,
+        "arm_bridge_isa_ready": len(missing_flags) == 0,
+        "libndk_arm32_isa_ready": len(missing_libndk_arm32_flags) == 0,
+        "missing_arm_bridge_flags": missing_flags,
+        "missing_libndk_arm32_flags": missing_libndk_arm32_flags,
+    }
+
+
+def _inspect_binfmt_misc(
+    filesystems_path: str = "/proc/filesystems",
+    binfmt_dir_path: str = "/proc/sys/fs/binfmt_misc",
+) -> dict:
+    fs_text = _read_first(filesystems_path)
+    in_proc_filesystems = any(
+        line.split()[-1] == "binfmt_misc"
+        for line in fs_text.splitlines()
+        if line.strip()
+    )
+    binfmt_dir = pathlib.Path(binfmt_dir_path)
+    mountpoint_present = binfmt_dir.is_dir()
+    mounted = False
+    entries: list[str] = []
+    if mountpoint_present:
+        try:
+            mounted = (binfmt_dir / "status").exists()
+            entries = sorted(
+                p.name
+                for p in binfmt_dir.iterdir()
+                if p.name not in ("register", "status")
+            )
+        except OSError:
+            pass
+    lower_entries = {e.lower() for e in entries}
+    return {
+        "in_proc_filesystems": in_proc_filesystems,
+        "mountpoint_present": mountpoint_present,
+        "mounted": mounted,
+        "entries": entries,
+        "arm_registered": any("arm" in e and "arm64" not in e for e in lower_entries),
+        "arm64_registered": any("arm64" in e or "aarch64" in e for e in lower_entries),
+    }
+
+
+def collect(
+    timeout: float,
+    *,
+    cpuinfo_path: str = "/proc/cpuinfo",
+    filesystems_path: str = "/proc/filesystems",
+    binfmt_dir_path: str = "/proc/sys/fs/binfmt_misc",
+    which_fn=shutil.which,
+) -> dict:
+    mem_total_kb = 0
+    for line in _read_first("/proc/meminfo").splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                mem_total_kb = int(parts[1])
+            break
+
+    binder_nodes = sorted(
+        p.name for p in pathlib.Path("/dev").glob("*binder*") if p.name != "binderfs"
+    ) if pathlib.Path("/dev").is_dir() else []
+    binderfs_mounted = any(
+        " - binder " in line and " /dev/binderfs " in line
+        for line in _read_first("/proc/self/mountinfo").splitlines()
+    ) or bool(binder_nodes)
+    bt_adapters = sorted(
+        p.name for p in pathlib.Path("/sys/class/bluetooth").iterdir()
+    ) if pathlib.Path("/sys/class/bluetooth").is_dir() else []
+    dri_nodes = sorted(
+        p.name for p in pathlib.Path("/dev/dri").iterdir()
+    ) if pathlib.Path("/dev/dri").is_dir() else []
+    tpm_nodes = sorted(
+        p.name for p in pathlib.Path("/dev").glob("tpm*")
+    ) if pathlib.Path("/dev").is_dir() else []
+
+    cpu_info = _inspect_cpuinfo(cpuinfo_path)
+    binfmt_info = _inspect_binfmt_misc(filesystems_path, binfmt_dir_path)
+
+    rc_k, kernel = _run(["uname", "-r"], timeout)
+    waydroid_bin = which_fn("waydroid")
+    lxc_bin = which_fn("lxc-info")
+    adb_bin = which_fn("adb")
+    gdbus_bin = which_fn("gdbus")
+    bt_bridge_bin = which_fn("mai-bluetooth-bridge")
+    nvidia_smi = which_fn("nvidia-smi")
+    gpu_summary = ""
+    if nvidia_smi:
+        rc_g, out_g = _run([nvidia_smi, "--query-gpu=name,driver_version", "--format=csv,noheader"], timeout)
+        if rc_g == 0:
+            gpu_summary = out_g
+
+    checks = {
+        "cpu_count": os.cpu_count() or 0,
+        "cpu_vendor": cpu_info["vendor"],
+        "cpu_model_name": cpu_info["model_name"],
+        "cpu_family": cpu_info["cpu_family"],
+        "cpu_hypervisor": cpu_info["hypervisor"],
+        "cpu_isa_flags": {
+            "ssse3": cpu_info["ssse3"],
+            "sse4_1": cpu_info["sse4_1"],
+            "sse4_2": cpu_info["sse4_2"],
+            "popcnt": cpu_info["popcnt"],
+            "movbe": cpu_info["movbe"],
+            "avx": cpu_info["avx"],
+            "avx2": cpu_info["avx2"],
+            "fma": cpu_info["fma"],
+            "f16c": cpu_info["f16c"],
+            "bmi1": cpu_info["bmi1"],
+            "bmi2": cpu_info["bmi2"],
+            "aes": cpu_info["aes"],
+            "pclmulqdq": cpu_info["pclmulqdq"],
+            "sha_ni": cpu_info["sha_ni"],
+            "abm": cpu_info["abm"],
+            "lzcnt": cpu_info["lzcnt"],
+            "teto_fast_bmi2": cpu_info["teto_fast_bmi2"],
+            "arm_bridge_isa_ready": cpu_info["arm_bridge_isa_ready"],
+            "libndk_arm32_isa_ready": cpu_info["libndk_arm32_isa_ready"],
+            "missing_arm_bridge_flags": cpu_info["missing_arm_bridge_flags"],
+            "missing_libndk_arm32_flags": cpu_info["missing_libndk_arm32_flags"],
+        },
+        "binfmt_misc": binfmt_info,
+        "mem_total_mib": mem_total_kb // 1024,
+        "kernel": kernel if rc_k == 0 else "unknown",
+        "binder_nodes": binder_nodes,
+        "binderfs_mounted": binderfs_mounted,
+        "dri_nodes": dri_nodes,
+        "nvidia_gpu": gpu_summary or None,
+        "tpm_nodes": tpm_nodes,
+        "bluetooth_adapters": bt_adapters,
+        "tools": {
+            "waydroid": bool(waydroid_bin),
+            "lxc-info": bool(lxc_bin),
+            "adb": bool(adb_bin),
+            "gdbus": bool(gdbus_bin),
+            "mai-bluetooth-bridge": bool(bt_bridge_bin),
+        },
+        "optional_tools": {
+            "adb": {
+                "installed": bool(adb_bin),
+                "required": False,
+                "reason": "Optional; waydroid shell transport is natively supported",
+            },
+        },
+    }
+
+    blockers: list[str] = []
+    notes: list[str] = []
+    if not checks["binderfs_mounted"]:
+        blockers.append("binderfs/binder device nodes absent")
+    if not bt_adapters:
+        blockers.append("no physical Bluetooth HCI adapter in /sys/class/bluetooth")
+    if not waydroid_bin and not adb_bin:
+        blockers.append("neither waydroid CLI nor adb CLI is installed")
+    elif waydroid_bin and not adb_bin:
+        notes.append("adb CLI not installed (optional: waydroid shell transport supported)")
+    elif adb_bin and not waydroid_bin:
+        notes.append("waydroid CLI not installed (adb transport available)")
+
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64", "i386", "i686"):
+        if cpu_info["missing_arm_bridge_flags"]:
+            blockers.append(
+                "host CPU missing required native bridge ISA flags: "
+                + ", ".join(cpu_info["missing_arm_bridge_flags"])
+            )
+        elif not cpu_info["movbe"]:
+            notes.append(
+                "host CPU lacks 'movbe' flag required by 32-bit lib/libndk_translation.so "
+                "(ARM32 libndk will fail with SIGILL)"
+            )
+        if cpu_info["vendor"] == "AuthenticAMD" and cpu_info["cpu_family"] is not None:
+            if cpu_info["cpu_family"] >= 25 and cpu_info["bmi2"]:
+                notes.append(
+                    f"AMD Zen 3+ (cpu_family={cpu_info['cpu_family']}) detected: fast hardware BMI2 available for Teto/Berberis"
+                )
+            elif cpu_info["cpu_family"] < 25 and cpu_info["bmi2"]:
+                notes.append(
+                    f"Pre-Zen 3 AMD (cpu_family={cpu_info['cpu_family']}) detected: BMI2 PEXT/PDEP is microcoded"
+                )
+
+    if not binfmt_info["in_proc_filesystems"] and not binfmt_info["mounted"]:
+        notes.append("binfmt_misc not detected in /proc/filesystems or /proc/sys/fs/binfmt_misc")
+
+    return {
+        "schema_version": 1,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        "read_only": True,
+        "overall_status": "READY" if not blockers else "PARTIAL",
+        "checks": checks,
+        "blockers": blockers,
+        "notes": notes,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Read-only MAI hardware readiness check")
+    p.add_argument("--timeout", type=float, default=5.0)
+    p.add_argument("--json-out", type=pathlib.Path, default=None)
+    args = p.parse_args(argv)
+    if args.timeout <= 0:
+        print("error: --timeout must be positive", file=sys.stderr)
+        return 2
+    report = collect(args.timeout)
+    rendered = json.dumps(report, indent=2)
+    if args.json_out:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if report["overall_status"] == "READY" else 3
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -571,12 +571,12 @@ async fn build_image(config: &RecoveryUsbConfig, handler: &OutputHandler) -> Rec
 
     // Save kernel and initramfs to /tmp/ for ISO build (avoids mount issues in WSL2)
     handler.message("Saving kernel and initramfs to /tmp/ for ISO build...");
-    let tmp_kernel = std::path::Path::new("/tmp/mark-recovery-kernel");
+    let tmp_kernel = iso::live_kernel_path();
     let tmp_initramfs = std::path::Path::new("/tmp/mark-recovery-initramfs.img");
     let kernel_src = recovery_mount.join("boot/vmlinuz-linux");
     let initramfs_src = recovery_mount.join("boot/initramfs-linux.img");
     if kernel_src.exists() {
-        let _ = std::fs::copy(&kernel_src, tmp_kernel);
+        let _ = std::fs::copy(&kernel_src, &tmp_kernel);
         info!("Saved kernel to {}", tmp_kernel.display());
     }
     if initramfs_src.exists() {
@@ -999,13 +999,17 @@ async fn run_iso(
     // Mandatory pre-packaging validation: Live rootfs squashfs must exist.
     // Refuse to create a Recovery-only ISO as a silent substitute for the
     // complete Live Installer rootfs.
-    let live_squashfs_src = Path::new("/tmp/live-squashfs/airootfs.sfs");
+    let live_squashfs_src = iso::live_squashfs_path();
     if !live_squashfs_src.exists() {
         return Err(RecoveryUsbError::IsoCreation(format!(
-            "Live rootfs squashfs not found at /tmp/live-squashfs/airootfs.sfs. The full Live Installer rootfs must be built before ISO packaging. Refusing to create an incomplete Recovery-only ISO."
+            "Live rootfs squashfs not found at {}. Set {}= or build the full Live \
+             Installer rootfs before ISO packaging. Refusing to create an \
+             incomplete Recovery-only ISO.",
+            live_squashfs_src.display(),
+            iso::LIVE_SQUASHFS_ENV
         )));
     }
-    let live_squashfs_meta = fs::metadata(live_squashfs_src)
+    let live_squashfs_meta = fs::metadata(&live_squashfs_src)
         .with_context(|| "Failed to read Live rootfs squashfs metadata")?;
     info!(
         "✅ Live rootfs squashfs found: {} ({} MB)",
@@ -1014,9 +1018,9 @@ async fn run_iso(
     );
 
     if args.hybrid {
-        iso::create_hybrid_iso(&config.image)?;
+        iso::create_hybrid_iso_with_paths(&config.image, &image_path, &output_path)?;
     } else {
-        iso::create_iso_image(&config.image)?;
+        iso::create_iso_image_with_paths(&config.image, &image_path, &output_path)?;
     }
 
     handler.message(&format!("ISO created: {}", output_path.display()));

@@ -2,10 +2,9 @@
 
 use super::error::RollbackError;
 use super::state_machine::{RollbackOperation, RollbackState, RollbackStateMachine};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use mark_snapshot_manager::{SnapshotId, SnapshotMetadata};
-use mark_storage_backend::{AuthorizationToken, verify_authorization};
-use mark_system_backend;
+use mark_storage_backend::AuthorizationToken;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -17,18 +16,77 @@ pub fn state_machine() -> &'static RollbackStateMachine {
     STATE_MACHINE.get_or_init(RollbackStateMachine::new)
 }
 
+/// Verify that an [`AuthorizationToken`] authorizes a rollback against the
+/// approved Mark Linux volume group.
+///
+/// Fails closed if the token string or plan hash is empty, the target VG is not
+/// the approved Mark Linux VG, the device path does not match `/dev/<vg>`, the
+/// token does not explicitly permit `"rollback"`, or the token has expired.
+pub fn verify_authorization(
+    token: &AuthorizationToken,
+    expected_vg_name: &str,
+) -> Result<(), RollbackError> {
+    if token.token.trim().is_empty() {
+        return Err(RollbackError::AuthorizationFailed(
+            "authorization token is empty".to_string(),
+        ));
+    }
+
+    if token.plan_hash.trim().is_empty() {
+        return Err(RollbackError::AuthorizationFailed(
+            "authorization plan hash is empty".to_string(),
+        ));
+    }
+
+    if expected_vg_name != mark_lvm_allocation::VG_NAME {
+        return Err(RollbackError::AuthorizationFailed(format!(
+            "unapproved target volume group: expected {}, got {}",
+            mark_lvm_allocation::VG_NAME,
+            expected_vg_name
+        )));
+    }
+
+    let expected_device = format!("/dev/{expected_vg_name}");
+    if token.device_path != expected_device {
+        return Err(RollbackError::AuthorizationFailed(format!(
+            "device path mismatch: expected {expected_device}, got {}",
+            token.device_path
+        )));
+    }
+
+    if !token.operations.iter().any(|op| op == "rollback") {
+        return Err(RollbackError::AuthorizationFailed(
+            "authorization token does not authorize 'rollback' operation".to_string(),
+        ));
+    }
+
+    if let Some(expires_at) = token.expires_at
+        && Utc::now() >= expires_at
+    {
+        return Err(RollbackError::AuthorizationFailed(
+            "authorization token expired".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Execute a rollback operation.
 ///
 /// This is the main entry point for executing a rollback. It:
-/// 1. Validates the rollback candidate
-/// 2. Creates the rollback operation
-/// 3. Executes the state machine through all phases
-/// 4. Returns the final operation status
+/// 1. Verifies the caller's authorization token (fail closed)
+/// 2. Validates the rollback candidate
+/// 3. Creates the rollback operation
+/// 4. Executes the state machine through all phases
+/// 5. Returns the final operation status
 pub async fn execute_rollback(
     snapshot_id: SnapshotId,
     authorization_token: AuthorizationToken,
     reason: String,
 ) -> Result<RollbackOperation, RollbackError> {
+    // Enforce authorization before touching snapshot state or executing mutations.
+    verify_authorization(&authorization_token, mark_lvm_allocation::VG_NAME)?;
+
     // Validate candidate first
     let validation = super::validation::validate_rollback_candidate(snapshot_id).await?;
     if !validation.valid {
@@ -49,6 +107,9 @@ pub async fn execute_rollback(
 pub async fn execute_rollback_phases(
     mut operation: RollbackOperation,
 ) -> Result<RollbackOperation, RollbackError> {
+    // Fail closed if the operation carries an unauthorized or expired token.
+    verify_authorization(&operation.authorization_token, mark_lvm_allocation::VG_NAME)?;
+
     let snapshot_id = operation.snapshot_id;
 
     // Phase 1: Validating
@@ -58,6 +119,7 @@ pub async fn execute_rollback_phases(
     operation =
         transition_or_fail(state_machine(), operation, RollbackState::PreMergeChecks).await?;
     let snapshot = get_snapshot_metadata(snapshot_id).await?;
+    verify_authorization(&operation.authorization_token, &snapshot.vg_name)?;
     pre_merge_checks(&snapshot).await?;
 
     // Phase 3: Deactivating origin filesystem
@@ -339,22 +401,116 @@ pub fn cancel_rollback(operation_id: Uuid) -> Result<RollbackOperation, Rollback
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Duration as ChronoDuration;
     use uuid::Uuid;
+
+    fn valid_token() -> AuthorizationToken {
+        AuthorizationToken {
+            device_path: format!("/dev/{}", mark_lvm_allocation::VG_NAME),
+            token: Uuid::new_v4().to_string(),
+            expires_at: Some(Utc::now() + ChronoDuration::minutes(5)),
+            operations: vec!["rollback".to_string()],
+            plan_hash: "sha256:valid-rollback-plan".to_string(),
+        }
+    }
 
     #[test]
     fn test_state_machine_access() {
         let sm = state_machine();
         let op = sm.create(
             mark_snapshot_manager::SnapshotId::new(),
-            mark_storage_backend::AuthorizationToken {
-                device_path: "/dev/mark-vg".to_string(),
-                token: Uuid::new_v4().to_string(),
-                expires_at: None,
-                operations: vec!["rollback".to_string()],
-                plan_hash: "test".to_string(),
-            },
+            valid_token(),
             "Test rollback".to_string(),
         );
         assert_eq!(op.state, RollbackState::Pending);
+    }
+
+    #[test]
+    fn test_verify_authorization_accepts_valid_token() {
+        assert!(verify_authorization(&valid_token(), mark_lvm_allocation::VG_NAME).is_ok());
+    }
+
+    #[test]
+    fn test_verify_authorization_rejects_empty_token_and_plan_hash() {
+        let mut blank_token = valid_token();
+        blank_token.token = "   ".to_string();
+        assert!(matches!(
+            verify_authorization(&blank_token, mark_lvm_allocation::VG_NAME),
+            Err(RollbackError::AuthorizationFailed(_))
+        ));
+
+        let mut blank_hash = valid_token();
+        blank_hash.plan_hash = String::new();
+        assert!(matches!(
+            verify_authorization(&blank_hash, mark_lvm_allocation::VG_NAME),
+            Err(RollbackError::AuthorizationFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_verify_authorization_rejects_device_vg_operation_and_expiry_violations() {
+        let mut wrong_device = valid_token();
+        wrong_device.device_path = "/dev/other-vg".to_string();
+        assert!(matches!(
+            verify_authorization(&wrong_device, mark_lvm_allocation::VG_NAME),
+            Err(RollbackError::AuthorizationFailed(_))
+        ));
+
+        assert!(matches!(
+            verify_authorization(&valid_token(), "unapproved-vg"),
+            Err(RollbackError::AuthorizationFailed(_))
+        ));
+
+        let mut wrong_op = valid_token();
+        wrong_op.operations = vec!["storage_execution".to_string()];
+        assert!(matches!(
+            verify_authorization(&wrong_op, mark_lvm_allocation::VG_NAME),
+            Err(RollbackError::AuthorizationFailed(_))
+        ));
+
+        let mut expired = valid_token();
+        expired.expires_at = Some(Utc::now() - ChronoDuration::seconds(1));
+        assert!(matches!(
+            verify_authorization(&expired, mark_lvm_allocation::VG_NAME),
+            Err(RollbackError::AuthorizationFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_execute_rollback_rejects_unauthorized_token_fail_closed() {
+        let mut unauthorized = valid_token();
+        unauthorized.operations.clear();
+
+        let err = execute_rollback(
+            SnapshotId::new(),
+            unauthorized,
+            "Unauthorized attempt".to_string(),
+        )
+        .await
+        .expect_err("unauthorized rollback execution must fail closed");
+        assert!(matches!(err, RollbackError::AuthorizationFailed(_)));
+    }
+
+    #[tokio::test]
+    async fn test_execute_rollback_phases_rejects_expired_token_fail_closed() {
+        let mut expired = valid_token();
+        expired.expires_at = Some(Utc::now() - ChronoDuration::seconds(10));
+
+        let op = state_machine().create(
+            SnapshotId::new(),
+            expired,
+            "Expired direct phase execution".to_string(),
+        );
+        let op_id = op.operation_id;
+
+        let err = execute_rollback_phases(op)
+            .await
+            .expect_err("expired rollback operation must fail closed");
+        assert!(matches!(err, RollbackError::AuthorizationFailed(_)));
+        // Operation must not have transitioned out of Pending.
+        assert_eq!(
+            state_machine().get(op_id).map(|o| o.state),
+            Some(RollbackState::Pending)
+        );
     }
 }

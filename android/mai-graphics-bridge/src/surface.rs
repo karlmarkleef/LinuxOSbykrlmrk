@@ -1,18 +1,7 @@
 //! Surface module for MAI Graphics Bridge
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::sync::RwLock;
-use tracing::{debug, error, info, warn};
-
-use super::{
-    DamageRegion, DrmFormat, GraphicsBridgeConfig, GraphicsBridgeError, Size, SurfaceHandle,
-    SurfaceId,
-};
+use tracing::info;
 
 /// Surface Manager for Wayland surface management
 pub struct SurfaceManager {
@@ -83,7 +72,7 @@ impl SurfaceManager {
         surface_id: super::SurfaceId,
         size: super::Size,
     ) -> Result<(), super::GraphicsBridgeError> {
-        if let Some(mut surface) = self.surfaces.write().await.get_mut(&surface_id.0) {
+        if let Some(surface) = self.surfaces.write().await.get_mut(&surface_id.0) {
             surface.width = size.width;
             surface.height = size.height;
         }

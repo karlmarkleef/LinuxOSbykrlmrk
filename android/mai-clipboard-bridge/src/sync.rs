@@ -1,12 +1,10 @@
 //! Clipboard synchronization manager
 
-use crate::{ClipboardBridgeError, ClipboardContent, ClipboardFormat, ClipboardSource};
-use std::collections::HashMap;
+use crate::{ClipboardBridgeError, ClipboardContent, ClipboardFormat};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
-use tokio::sync::RwLock;
-use tracing::{debug, warn};
+use tracing::warn;
 
 /// Synchronization direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

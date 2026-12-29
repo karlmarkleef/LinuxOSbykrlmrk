@@ -7,25 +7,34 @@
 pub mod apk_installer;
 pub mod aur_backend;
 pub mod flatpak_backend;
+pub mod service;
+pub mod transaction;
 pub mod types;
+pub mod waydroid_backend;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::atomic::AtomicU64;
 
 use anyhow::Result;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
+use tokio::sync::RwLock;
 use uuid::Uuid;
-
-use mai_core::RuntimeCommand;
 
 // Re-export shared types
 pub use types::*;
+
+// Re-export the transaction coordinator so callers do not need deep paths.
+pub use transaction::{
+    ApkInspection, PackageBackend, PackageTransactionManager, Reconciliation, RecoveryReport,
+    TransactionAuthorization, TransactionOperation, TransactionPolicy, UninstallOutcome,
+    VerificationReport,
+};
+
+pub use service::{
+    LaunchRequestOutcome, MaiPackageService, MaiPackageServiceConfig, ServiceDiagnostics,
+};
+pub use waydroid_backend::{WaydroidPackageBackend, WaydroidValidationBackend};
 
 /// Result type for package manager operations
 pub type PackageManagerResult<T> = Result<T, PackageManagerError>;
@@ -112,21 +121,29 @@ pub enum PackageManagerError {
 }
 
 /// Package manager main struct
+///
+/// The high-level install/remove pipeline is not implemented yet. State that
+/// only that pipeline would use is retained but intentionally unread, so the
+/// dead-code lint is silenced instead of deleting future integration points.
 pub struct PackageManager {
+    #[allow(dead_code)]
     config: PackageManagerConfig,
     installed_packages: Arc<RwLock<HashMap<String, PackageInfo>>>,
     available_packages: Arc<RwLock<HashMap<String, PackageInfo>>>,
+    #[allow(dead_code)]
     operations: Arc<RwLock<HashMap<Uuid, PendingOperation>>>,
+    #[allow(dead_code)]
     repositories: Arc<RwLock<Vec<Repository>>>,
+    #[allow(dead_code)]
     download_semaphore: Arc<tokio::sync::Semaphore>,
+    #[allow(dead_code)]
     install_semaphore: Arc<tokio::sync::Semaphore>,
+    #[allow(dead_code)]
     next_operation_id: AtomicU64,
 }
 
 impl PackageManager {
     pub fn new(config: PackageManagerConfig) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel::<RuntimeCommand>();
-
         Self {
             config,
             installed_packages: Arc::new(RwLock::new(HashMap::new())),
@@ -153,108 +170,32 @@ impl PackageManager {
         Ok(())
     }
 
-    /// Install packages
+    /// Install packages.
+    ///
+    /// This high-level pipeline is not implemented. It previously reported
+    /// success without downloading or installing anything. Use
+    /// [`PackageTransactionManager`] with an
+    /// [`ApkInstaller`](crate::apk_installer::ApkInstaller) backend instead.
     pub async fn install(
         &self,
-        request: InstallRequest,
+        _request: InstallRequest,
     ) -> Result<Vec<InstallProgress>, PackageManagerError> {
-        let operation_id = Uuid::new_v4();
-
-        // Check dependencies
-        self.check_dependencies(&request.package_ids).await?;
-
-        // Check disk space
-        self.check_disk_space(&request.package_ids).await?;
-
-        // Create operation
-        let operation = PendingOperation {
-            id: Uuid::new_v4(),
-            operation_type: OperationType::Install,
-            package_id: request.package_ids.join(","),
-            status: OperationStatus::Pending,
-            progress: 0.0,
-            started_at: SystemTime::now(),
-            updated_at: SystemTime::now(),
-            error: None,
-        };
-
-        self.operations
-            .write()
-            .await
-            .insert(operation.id, operation);
-
-        // Process installation
-        let mut results = Vec::new();
-        for pkg_id in &request.package_ids {
-            let progress = self.install_single(pkg_id, &request).await?;
-            results.push(progress);
-        }
-
-        Ok(results)
-    }
-
-    async fn install_single(
-        &self,
-        package_id: &str,
-        request: &InstallRequest,
-    ) -> Result<InstallProgress, PackageManagerError> {
-        let mut progress = InstallProgress {
-            package_id: package_id.to_string(),
-            status: InstallStatus::Pending,
-            progress_percent: 0.0,
-            bytes_downloaded: 0,
-            total_bytes: 0,
-            current_file: String::new(),
-            speed_bps: 0,
-            eta_seconds: None,
-            error: None,
-        };
-
-        // Download
-        progress.status = InstallStatus::Downloading;
-        self.download_package(package_id, &mut progress).await?;
-
-        // Verify
-        progress.status = InstallStatus::Verifying;
-        self.verify_package(package_id).await?;
-
-        // Install
-        progress.status = InstallStatus::Installing;
-        self.install_package(package_id).await?;
-
-        progress.status = InstallStatus::Installed;
-        progress.progress_percent = 100.0;
-
-        Ok(progress)
-    }
-
-    async fn download_package(
-        &self,
-        package_id: &str,
-        progress: &mut InstallProgress,
-    ) -> Result<(), PackageManagerError> {
-        // Implementation would download from repository
-        // This is a placeholder
-        Ok(())
-    }
-
-    async fn verify_package(&self, package_id: &str) -> Result<(), PackageManagerError> {
-        // Verify checksums and signatures
-        Ok(())
-    }
-
-    async fn install_package(&self, package_id: &str) -> Result<(), PackageManagerError> {
-        // Extract and install package
-        Ok(())
+        Err(PackageManagerError::InstallationFailed(
+            "the high-level PackageManager install pipeline is not implemented; use PackageTransactionManager with ApkInstaller".to_string(),
+        ))
     }
 
     /// Remove packages
+    ///
+    /// Not implemented. Returns an explicit error instead of an empty success
+    /// list. Use [`PackageTransactionManager::uninstall`].
     pub async fn remove(
         &self,
-        request: RemoveRequest,
+        _request: RemoveRequest,
     ) -> Result<Vec<InstallProgress>, PackageManagerError> {
-        // Implementation
-        Ok(Vec::new())
+        Err(PackageManagerError::RemovalFailed(
+            "the high-level PackageManager removal pipeline is not implemented; use PackageTransactionManager::uninstall".to_string(),
+        ))
     }
 
     /// Search packages
@@ -270,9 +211,11 @@ impl PackageManager {
     }
 
     /// Show package details
+    ///
+    /// Only packages already known to this instance can be returned. Unknown
+    /// packages produce an explicit error instead of a fabricated default.
     pub async fn show(&self, package_id: &str) -> Result<PackageInfo, PackageManagerError> {
-        // Return package info
-        Ok(PackageInfo::default())
+        self.get_package_info(package_id).await
     }
 
     /// List installed packages
@@ -307,8 +250,15 @@ impl PackageManager {
     }
 
     /// Verify package integrity
-    pub async fn verify(&self, package_id: &str) -> Result<bool, PackageManagerError> {
-        Ok(true)
+    ///
+    /// No integrity/verification backend is wired into this high-level
+    /// orchestrator, so this fails closed. Use
+    /// [`PackageTransactionManager::verify`] to compare package-manager state
+    /// with the Registry, and the APK inspector for file integrity.
+    pub async fn verify(&self, _package_id: &str) -> Result<bool, PackageManagerError> {
+        Err(PackageManagerError::VerificationFailed(
+            "no package verification backend is configured for the high-level PackageManager; use PackageTransactionManager::verify or inspect the APK directly".to_string(),
+        ))
     }
 
     /// Get package info
@@ -327,16 +277,6 @@ impl PackageManager {
         }
 
         Err(PackageManagerError::PackageNotFound(package_id.to_string()))
-    }
-
-    async fn check_dependencies(&self, package_ids: &[String]) -> Result<(), PackageManagerError> {
-        // Check dependencies for all packages
-        Ok(())
-    }
-
-    async fn check_disk_space(&self, package_ids: &[String]) -> Result<(), PackageManagerError> {
-        // Check available disk space
-        Ok(())
     }
 
     async fn refresh_repositories(&self) -> Result<(), PackageManagerError> {

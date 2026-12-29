@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# Phase 5 fail-closed Waydroid Android image SHA-256 integrity verifier.
+# Verifies system.img and vendor.img against a SHA-256 manifest without
+# following symlinks and emits a structured JSON report.
+set -Eeuo pipefail
+
+images_dir="/var/lib/waydroid/images"
+manifest_path=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --images-dir) images_dir="${2:-}"; shift 2 ;;
+    --manifest)   manifest_path="${2:-}"; shift 2 ;;
+    -h|--help)
+      echo "Usage: mark-waydroid-verify-images [--images-dir DIR] [--manifest PATH]"
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "$manifest_path" ]]; then
+  manifest_path="$images_dir/SHA256SUMS"
+fi
+
+PYTHONDONTWRITEBYTECODE=1 python3 -B - "$images_dir" "$manifest_path" <<'PY'
+import hashlib
+import hmac
+import json
+import os
+import pathlib
+import re
+import stat
+import sys
+
+REQUIRED_IMAGES = ("system.img", "vendor.img")
+LINE_RE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$")
+CHUNK_BYTES = 1024 * 1024
+
+images_dir = pathlib.Path(sys.argv[1])
+manifest_path = pathlib.Path(sys.argv[2])
+
+errors: list[str] = []
+results: dict[str, dict] = {}
+
+
+def fail_report() -> int:
+    print(
+        json.dumps(
+            {
+                "ok": False,
+                "images_dir": str(images_dir),
+                "manifest": str(manifest_path),
+                "images": results,
+                "errors": errors,
+            },
+            indent=2,
+        )
+    )
+    return 1
+
+
+# 1. Validate images directory itself (must exist, be a real directory, not a symlink).
+if not os.path.lexists(images_dir):
+    errors.append(f"Images directory does not exist: {images_dir}")
+    raise SystemExit(fail_report())
+dir_st = os.lstat(images_dir)
+if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+    errors.append(f"Refusing symlink or non-directory images path: {images_dir}")
+    raise SystemExit(fail_report())
+
+# 2. Validate and parse SHA-256 manifest without following symlinks.
+if not os.path.lexists(manifest_path):
+    errors.append(f"SHA-256 manifest does not exist: {manifest_path}")
+    raise SystemExit(fail_report())
+man_st = os.lstat(manifest_path)
+if stat.S_ISLNK(man_st.st_mode) or not stat.S_ISREG(man_st.st_mode):
+    errors.append(f"Refusing symlink or non-regular manifest file: {manifest_path}")
+    raise SystemExit(fail_report())
+if man_st.st_size <= 0 or man_st.st_size > 1024 * 1024:
+    errors.append(f"SHA-256 manifest size out of bounds (1..1048576 bytes): {manifest_path}")
+    raise SystemExit(fail_report())
+
+expected_digests: dict[str, str] = {}
+man_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+try:
+    man_fd = os.open(str(manifest_path), man_flags)
+except OSError as exc:
+    errors.append(f"Cannot open manifest {manifest_path}: {exc}")
+    raise SystemExit(fail_report())
+
+try:
+    with os.fdopen(man_fd, "r", encoding="utf-8", errors="strict") as handle:
+        for line_no, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = LINE_RE.fullmatch(stripped)
+            if not match:
+                errors.append(f"Malformed manifest entry on line {line_no}")
+                continue
+            digest = match.group(1).lower()
+            raw_name = match.group(2).strip()
+            if raw_name.startswith("./"):
+                raw_name = raw_name[2:]
+            if "/" in raw_name or "\\" in raw_name or ".." in raw_name or not raw_name:
+                errors.append(f"Unsafe manifest path on line {line_no}: {raw_name!r}")
+                continue
+            if raw_name in expected_digests and expected_digests[raw_name] != digest:
+                errors.append(f"Conflicting duplicate manifest digest for {raw_name}")
+                continue
+            expected_digests[raw_name] = digest
+except (OSError, UnicodeDecodeError) as exc:
+    errors.append(f"Failed reading manifest {manifest_path}: {exc}")
+    raise SystemExit(fail_report())
+
+for req_name in REQUIRED_IMAGES:
+    if req_name not in expected_digests:
+        errors.append(f"Required image missing from SHA-256 manifest: {req_name}")
+
+# 3. Verify each required image file strictly (non-symlink, regular, non-empty, exact SHA-256).
+for img_name in REQUIRED_IMAGES:
+    img_path = images_dir / img_name
+    expected = expected_digests.get(img_name)
+    entry = {
+        "path": str(img_path),
+        "expected_sha256": expected,
+        "actual_sha256": None,
+        "size_bytes": None,
+        "verified": False,
+    }
+    if not os.path.lexists(img_path):
+        errors.append(f"Required image missing: {img_path}")
+        results[img_name] = entry
+        continue
+    try:
+        st = os.lstat(img_path)
+    except OSError as exc:
+        errors.append(f"Cannot stat image {img_path}: {exc}")
+        results[img_name] = entry
+        continue
+    if stat.S_ISLNK(st.st_mode):
+        errors.append(f"Refusing symlinked image file: {img_path}")
+        results[img_name] = entry
+        continue
+    if not stat.S_ISREG(st.st_mode):
+        errors.append(f"Refusing non-regular image file: {img_path}")
+        results[img_name] = entry
+        continue
+    if st.st_size <= 0:
+        errors.append(f"Refusing empty (0-byte) image file: {img_path}")
+        entry["size_bytes"] = st.st_size
+        results[img_name] = entry
+        continue
+
+    hasher = hashlib.sha256()
+    total_read = 0
+    try:
+        fd = os.open(str(img_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError as exc:
+        errors.append(f"Cannot open image without following symlinks {img_path}: {exc}")
+        results[img_name] = entry
+        continue
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size <= 0:
+            errors.append(f"Image failed post-open regular/size verification: {img_path}")
+            results[img_name] = entry
+            continue
+        while True:
+            chunk = os.read(fd, CHUNK_BYTES)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total_read += len(chunk)
+    finally:
+        os.close(fd)
+
+    actual = hasher.hexdigest()
+    entry["size_bytes"] = total_read
+    entry["actual_sha256"] = actual
+    if expected is None:
+        results[img_name] = entry
+        continue
+    if not hmac.compare_digest(actual, expected):
+        errors.append(
+            f"SHA-256 mismatch for {img_name}: expected={expected}, actual={actual}"
+        )
+        results[img_name] = entry
+        continue
+    entry["verified"] = True
+    results[img_name] = entry
+
+if errors:
+    raise SystemExit(fail_report())
+
+print(
+    json.dumps(
+        {
+            "ok": True,
+            "images_dir": str(images_dir),
+            "manifest": str(manifest_path),
+            "images": results,
+            "errors": [],
+        },
+        indent=2,
+    )
+)
+PY

@@ -6,15 +6,12 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{RwLock, mpsc};
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tracing::{error, info};
 
 mod capabilities;
 mod permissions;
@@ -31,7 +28,10 @@ pub use sandbox::{
     SandboxState,
 };
 pub use seccomp::{
-    SeccompAction, SeccompArg, SeccompArgOp, SeccompFilter, SeccompManager, SeccompRule,
+    AUDIT_ARCH_AARCH64, AUDIT_ARCH_I386, AUDIT_ARCH_X86_64, DANGEROUS_SYSCALLS, SeccompAction,
+    SeccompArg, SeccompArgOp, SeccompFilter, SeccompManager, SeccompRule,
+    default_blocked_syscall_numbers, is_valid_seccomp_syscall, native_audit_arch,
+    profiles as seccomp_profiles, resolve_syscall_name,
 };
 pub use selinux::{SelinuxContext, SelinuxManager, SelinuxState};
 
@@ -76,6 +76,16 @@ pub enum SecurityError {
 
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
+
+    #[error("Persistence error: {0}")]
+    PersistenceError(String),
+
+    /// The permission snapshot was committed (atomic rename completed) but a
+    /// subsequent durability step (parent-directory sync) failed. The new
+    /// state is on disk and kept in memory; callers must not treat this as
+    /// "nothing was written".
+    #[error("Permission state committed to {path}, but durability is uncertain: {reason}")]
+    PersistenceCommittedAfterError { path: String, reason: String },
 
     #[error("Configuration error: {0}")]
     ConfigError(String),
@@ -128,14 +138,25 @@ impl SecurityManager {
         Ok(())
     }
 
+    /// Return the active security configuration.
+    pub fn config(&self) -> &SecurityConfig {
+        &self.config
+    }
+
     /// Check if an operation is allowed for an app
     pub async fn check_permission(
         &self,
         app_id: &str,
         permission: &str,
     ) -> Result<bool, SecurityError> {
-        // Convert string to Permission enum
-        let perm = Self::str_to_permission(permission);
+        // Convert string to Permission enum. Unknown permission names must
+        // fail closed rather than silently mapping to an unrelated
+        // permission.
+        let perm = Self::str_to_permission(permission).ok_or_else(|| {
+            SecurityError::PolicyViolation(format!(
+                "unknown or unsupported permission: {permission}"
+            ))
+        })?;
         self.permissions.check_permission(app_id, perm).await
     }
 
@@ -145,7 +166,11 @@ impl SecurityManager {
         app_id: &str,
         permission: &str,
     ) -> Result<(), SecurityError> {
-        let perm = Self::str_to_permission(permission);
+        let perm = Self::str_to_permission(permission).ok_or_else(|| {
+            SecurityError::PolicyViolation(format!(
+                "unknown or unsupported permission: {permission}"
+            ))
+        })?;
         self.permissions.grant_permission(app_id, perm).await
     }
 
@@ -155,25 +180,19 @@ impl SecurityManager {
         app_id: &str,
         permission: &str,
     ) -> Result<(), SecurityError> {
-        let perm = Self::str_to_permission(permission);
+        let perm = Self::str_to_permission(permission).ok_or_else(|| {
+            SecurityError::PolicyViolation(format!(
+                "unknown or unsupported permission: {permission}"
+            ))
+        })?;
         self.permissions.revoke_permission(app_id, perm).await
     }
 
-    /// Convert string to Permission enum
-    fn str_to_permission(s: &str) -> permissions::Permission {
-        match s {
-            "camera" => permissions::Permission::Camera,
-            "microphone" => permissions::Permission::Microphone,
-            "location" => permissions::Permission::Location,
-            "contacts" => permissions::Permission::Contacts,
-            "phone" => permissions::Permission::Phone,
-            "sms" => permissions::Permission::SendSms,
-            "storage" => permissions::Permission::WriteExternalStorage,
-            "calendar" => permissions::Permission::Calendar,
-            "network" => permissions::Permission::NetworkAccess,
-            "bluetooth" => permissions::Permission::BluetoothAccess,
-            _ => permissions::Permission::Camera, // Default fallback
-        }
+    /// Convert string to Permission enum.
+    ///
+    /// Unknown or unsupported names return `None`; callers must fail closed.
+    fn str_to_permission(s: &str) -> Option<permissions::Permission> {
+        permissions::Permission::from_name(s)
     }
 
     /// Apply SELinux context to a process
@@ -218,50 +237,48 @@ impl SecurityManager {
     /// Convert local Capability to caps crate Capability
     fn capability_to_crate(caps: &[Capability]) -> Vec<caps::Capability> {
         caps.iter()
-            .map(|c| {
-                match c {
-                    Capability::NetBindService => caps::Capability::CAP_NET_BIND_SERVICE,
-                    Capability::SysResource => caps::Capability::CAP_SYS_RESOURCE,
-                    Capability::SysAdmin => caps::Capability::CAP_SYS_ADMIN,
-                    Capability::NetAdmin => caps::Capability::CAP_NET_ADMIN,
-                    Capability::SysRawio => caps::Capability::CAP_SYS_RAWIO,
-                    Capability::DacOverride => caps::Capability::CAP_DAC_OVERRIDE,
-                    Capability::SetPcap => caps::Capability::CAP_SETPCAP,
-                    Capability::SysChroot => caps::Capability::CAP_SYS_CHROOT,
-                    Capability::SysModule => caps::Capability::CAP_SYS_MODULE,
-                    Capability::SysPtrace => caps::Capability::CAP_SYS_PTRACE,
-                    Capability::Mknod => caps::Capability::CAP_MKNOD,
-                    Capability::AuditWrite => caps::Capability::CAP_AUDIT_WRITE,
-                    Capability::AuditControl => caps::Capability::CAP_AUDIT_CONTROL,
-                    Capability::SetFcap => caps::Capability::CAP_SETFCAP,
-                    Capability::MacAdmin => caps::Capability::CAP_MAC_ADMIN,
-                    Capability::Syslog => caps::Capability::CAP_SYSLOG,
-                    Capability::Bpf => caps::Capability::CAP_BPF,
-                    Capability::Perfmon => caps::Capability::CAP_PERFMON,
-                    Capability::WakeAlarm => caps::Capability::CAP_WAKE_ALARM,
-                    Capability::BlockSuspend => caps::Capability::CAP_BLOCK_SUSPEND,
-                    Capability::AuditRead => caps::Capability::CAP_AUDIT_READ,
-                    Capability::CheckpointRestore => caps::Capability::CAP_CHECKPOINT_RESTORE,
-                    Capability::NetBroadcast => caps::Capability::CAP_NET_BROADCAST,
-                    Capability::NetRaw => caps::Capability::CAP_NET_RAW,
-                    Capability::IpLock => caps::Capability::CAP_IPC_LOCK,
-                    Capability::SysBoot => caps::Capability::CAP_SYS_BOOT,
-                    Capability::SysNice => caps::Capability::CAP_SYS_NICE,
-                    Capability::SysTime => caps::Capability::CAP_SYS_TIME,
-                    Capability::SysTtyConfig => caps::Capability::CAP_SYS_TTY_CONFIG,
-                    Capability::Lease => caps::Capability::CAP_LEASE,
-                    Capability::Chown => caps::Capability::CAP_CHOWN,
-                    Capability::DacReadSearch => caps::Capability::CAP_DAC_READ_SEARCH,
-                    Capability::FOwner => caps::Capability::CAP_FOWNER,
-                    Capability::FSetId => caps::Capability::CAP_FSETID,
-                    Capability::Kill => caps::Capability::CAP_KILL,
-                    Capability::SetGid => caps::Capability::CAP_SETGID,
-                    Capability::SetUid => caps::Capability::CAP_SETUID,
-                    Capability::LinuxImmutable => caps::Capability::CAP_LINUX_IMMUTABLE,
-                    Capability::MacOverride => caps::Capability::CAP_MAC_OVERRIDE,
-                    Capability::IpMRoute => caps::Capability::CAP_NET_ADMIN, // Closest equivalent
-                    Capability::SysPacct => caps::Capability::CAP_SYS_PACCT, // Not in caps crate, map to SYS_ADMIN
-                }
+            .map(|c| match c {
+                Capability::NetBindService => caps::Capability::CAP_NET_BIND_SERVICE,
+                Capability::SysResource => caps::Capability::CAP_SYS_RESOURCE,
+                Capability::SysAdmin => caps::Capability::CAP_SYS_ADMIN,
+                Capability::NetAdmin => caps::Capability::CAP_NET_ADMIN,
+                Capability::SysRawio => caps::Capability::CAP_SYS_RAWIO,
+                Capability::DacOverride => caps::Capability::CAP_DAC_OVERRIDE,
+                Capability::SetPcap => caps::Capability::CAP_SETPCAP,
+                Capability::SysChroot => caps::Capability::CAP_SYS_CHROOT,
+                Capability::SysModule => caps::Capability::CAP_SYS_MODULE,
+                Capability::SysPtrace => caps::Capability::CAP_SYS_PTRACE,
+                Capability::Mknod => caps::Capability::CAP_MKNOD,
+                Capability::AuditWrite => caps::Capability::CAP_AUDIT_WRITE,
+                Capability::AuditControl => caps::Capability::CAP_AUDIT_CONTROL,
+                Capability::SetFcap => caps::Capability::CAP_SETFCAP,
+                Capability::MacAdmin => caps::Capability::CAP_MAC_ADMIN,
+                Capability::Syslog => caps::Capability::CAP_SYSLOG,
+                Capability::Bpf => caps::Capability::CAP_BPF,
+                Capability::Perfmon => caps::Capability::CAP_PERFMON,
+                Capability::WakeAlarm => caps::Capability::CAP_WAKE_ALARM,
+                Capability::BlockSuspend => caps::Capability::CAP_BLOCK_SUSPEND,
+                Capability::AuditRead => caps::Capability::CAP_AUDIT_READ,
+                Capability::CheckpointRestore => caps::Capability::CAP_CHECKPOINT_RESTORE,
+                Capability::NetBroadcast => caps::Capability::CAP_NET_BROADCAST,
+                Capability::NetRaw => caps::Capability::CAP_NET_RAW,
+                Capability::IpLock => caps::Capability::CAP_IPC_LOCK,
+                Capability::SysBoot => caps::Capability::CAP_SYS_BOOT,
+                Capability::SysNice => caps::Capability::CAP_SYS_NICE,
+                Capability::SysTime => caps::Capability::CAP_SYS_TIME,
+                Capability::SysTtyConfig => caps::Capability::CAP_SYS_TTY_CONFIG,
+                Capability::Lease => caps::Capability::CAP_LEASE,
+                Capability::Chown => caps::Capability::CAP_CHOWN,
+                Capability::DacReadSearch => caps::Capability::CAP_DAC_READ_SEARCH,
+                Capability::FOwner => caps::Capability::CAP_FOWNER,
+                Capability::FSetId => caps::Capability::CAP_FSETID,
+                Capability::Kill => caps::Capability::CAP_KILL,
+                Capability::SetGid => caps::Capability::CAP_SETGID,
+                Capability::SetUid => caps::Capability::CAP_SETUID,
+                Capability::LinuxImmutable => caps::Capability::CAP_LINUX_IMMUTABLE,
+                Capability::MacOverride => caps::Capability::CAP_MAC_OVERRIDE,
+                Capability::IpcOwner => caps::Capability::CAP_IPC_OWNER,
+                Capability::SysPacct => caps::Capability::CAP_SYS_PACCT,
             })
             .collect()
     }
@@ -342,6 +359,7 @@ impl SecurityManager {
             "CAP_NET_ADMIN" => Some(Capability::NetAdmin),
             "CAP_NET_RAW" => Some(Capability::NetRaw),
             "CAP_IPC_LOCK" => Some(Capability::IpLock),
+            "CAP_IPC_OWNER" => Some(Capability::IpcOwner),
             "CAP_SYS_MODULE" => Some(Capability::SysModule),
             "CAP_SYS_RAWIO" => Some(Capability::SysRawio),
             "CAP_SYS_CHROOT" => Some(Capability::SysChroot),
@@ -393,11 +411,7 @@ impl Default for SecurityConfig {
             enforce_capabilities: true,
             default_sandbox_profile: "default".to_string(),
             default_capabilities: vec![Capability::NetBindService, Capability::SysResource],
-            blocked_syscalls: vec![
-                313, // init_module
-                314, // delete_module
-                172, // keyctl
-            ],
+            blocked_syscalls: seccomp::default_blocked_syscall_numbers(),
             audit_enabled: true,
             audit_log_path: PathBuf::from("/var/log/mai/security-audit.log"),
         }
@@ -422,7 +436,7 @@ pub enum Capability {
     NetAdmin,
     NetRaw,
     IpLock,
-    IpMRoute,
+    IpcOwner,
     SysModule,
     SysRawio,
     SysChroot,
@@ -467,8 +481,8 @@ impl Capability {
             Capability::NetBroadcast => "CAP_NET_BROADCAST",
             Capability::NetAdmin => "CAP_NET_ADMIN",
             Capability::NetRaw => "CAP_NET_RAW",
-            Capability::IpLock => "CAP_IPLOCK",
-            Capability::IpMRoute => "CAP_IP_MROUTE",
+            Capability::IpLock => "CAP_IPC_LOCK",
+            Capability::IpcOwner => "CAP_IPC_OWNER",
             Capability::SysModule => "CAP_SYS_MODULE",
             Capability::SysRawio => "CAP_SYS_RAWIO",
             Capability::SysChroot => "CAP_SYS_CHROOT",
@@ -497,6 +511,9 @@ impl Capability {
         }
     }
 
+    /// Linux capability number, per `include/uapi/linux/capability.h`.
+    /// These must match the kernel bit positions used in the `/proc/<pid>/status`
+    /// `CapEff`/`CapPrm`/`CapInh` bitmaps.
     pub fn value(&self) -> u32 {
         match self {
             Capability::Chown => 0,
@@ -512,34 +529,34 @@ impl Capability {
             Capability::NetBindService => 10,
             Capability::NetBroadcast => 11,
             Capability::NetAdmin => 12,
-            Capability::NetRaw => 12, // Same as NetAdmin in Linux
-            Capability::IpLock => 13,
-            Capability::IpMRoute => 14,
-            Capability::SysModule => 15,
-            Capability::SysRawio => 16,
-            Capability::SysChroot => 16, // Same as SysRawio
-            Capability::SysPtrace => 17,
-            Capability::SysPacct => 18,
-            Capability::SysAdmin => 18,
-            Capability::SysBoot => 19,
-            Capability::SysNice => 20,
-            Capability::SysResource => 21,
-            Capability::SysTime => 21,
-            Capability::SysTtyConfig => 22,
-            Capability::Mknod => 23,
-            Capability::Lease => 24,
-            Capability::AuditWrite => 25,
-            Capability::AuditControl => 26,
-            Capability::SetFcap => 26,
-            Capability::MacOverride => 27,
-            Capability::MacAdmin => 28,
-            Capability::Syslog => 27,
-            Capability::WakeAlarm => 28,
-            Capability::BlockSuspend => 29,
-            Capability::AuditRead => 30,
-            Capability::Perfmon => 31,
-            Capability::Bpf => 32,
-            Capability::CheckpointRestore => 33,
+            Capability::NetRaw => 13,
+            Capability::IpLock => 14,
+            Capability::IpcOwner => 15,
+            Capability::SysModule => 16,
+            Capability::SysRawio => 17,
+            Capability::SysChroot => 18,
+            Capability::SysPtrace => 19,
+            Capability::SysPacct => 20,
+            Capability::SysAdmin => 21,
+            Capability::SysBoot => 22,
+            Capability::SysNice => 23,
+            Capability::SysResource => 24,
+            Capability::SysTime => 25,
+            Capability::SysTtyConfig => 26,
+            Capability::Mknod => 27,
+            Capability::Lease => 28,
+            Capability::AuditWrite => 29,
+            Capability::AuditControl => 30,
+            Capability::SetFcap => 31,
+            Capability::MacOverride => 32,
+            Capability::MacAdmin => 33,
+            Capability::Syslog => 34,
+            Capability::WakeAlarm => 35,
+            Capability::BlockSuspend => 36,
+            Capability::AuditRead => 37,
+            Capability::Perfmon => 38,
+            Capability::Bpf => 39,
+            Capability::CheckpointRestore => 40,
         }
     }
 }
@@ -569,4 +586,116 @@ pub struct SandboxInfo {
     pub seccomp_filter: Option<String>,
     pub capabilities: Vec<Capability>,
     pub dropped_capabilities: Vec<Capability>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_or_unsupported_permission_strings_fail_closed() {
+        // "read_phone_state" is a real Android permission name that MAI does
+        // not model: unsupported and invalid names are both rejected, and
+        // neither is allowed to alias another permission.
+        for name in [
+            "",
+            "Camera",
+            "unknown",
+            "read_phone_state",
+            "android.permission.NOT_A_REAL_PERMISSION",
+        ] {
+            assert!(
+                SecurityManager::str_to_permission(name).is_none(),
+                "{name:?} must not resolve to a permission"
+            );
+        }
+    }
+
+    #[test]
+    fn known_permission_strings_resolve_to_the_same_permission() {
+        assert!(matches!(
+            SecurityManager::str_to_permission("camera"),
+            Some(permissions::Permission::Camera)
+        ));
+        assert!(matches!(
+            SecurityManager::str_to_permission("network"),
+            Some(permissions::Permission::NetworkAccess)
+        ));
+        assert!(matches!(
+            SecurityManager::str_to_permission("android.permission.CAMERA"),
+            Some(permissions::Permission::Camera)
+        ));
+    }
+
+    #[test]
+    fn ip_lock_capability_string_roundtrips() {
+        assert_eq!(Capability::IpLock.as_str(), "CAP_IPC_LOCK");
+        assert_eq!(
+            SecurityManager::capability_from_str(Capability::IpLock.as_str()),
+            Some(Capability::IpLock)
+        );
+    }
+
+    #[test]
+    fn ipc_owner_capability_maps_accurately_and_bogus_ip_mroute_is_rejected() {
+        assert_eq!(Capability::IpcOwner.as_str(), "CAP_IPC_OWNER");
+        assert_eq!(Capability::IpcOwner.value(), 15);
+        assert_eq!(
+            SecurityManager::capability_from_str("CAP_IPC_OWNER"),
+            Some(Capability::IpcOwner)
+        );
+        assert_eq!(
+            SecurityManager::capability_to_crate(&[Capability::IpcOwner]),
+            vec![caps::Capability::CAP_IPC_OWNER]
+        );
+        assert_eq!(SecurityManager::capability_from_str("CAP_IP_MROUTE"), None);
+    }
+
+    #[test]
+    fn default_security_config_blocks_accurate_dangerous_syscalls() {
+        let cfg = SecurityConfig::default();
+        for name in [
+            "mount",
+            "umount2",
+            "chroot",
+            "pivot_root",
+            "reboot",
+            "init_module",
+            "finit_module",
+            "delete_module",
+            "kexec_load",
+            "ptrace",
+            "setuid",
+            "setgid",
+            "capset",
+            "iopl",
+            "ioperm",
+            "swapon",
+            "swapoff",
+            "bpf",
+            "keyctl",
+            "open_by_handle_at",
+            "setuid32",
+            "setgid32",
+            "setresuid32",
+            "setresgid32",
+            "fchown32",
+            "chown32",
+        ] {
+            let nr = seccomp::resolve_syscall_name(name).expect("resolve syscall");
+            assert!(
+                cfg.blocked_syscalls.contains(&nr),
+                "SecurityConfig::default().blocked_syscalls must contain '{name}' (nr={nr})"
+            );
+        }
+
+        // Regression check: x86_64 syscall 314 is `sched_setattr`, which was
+        // previously mislabeled as `delete_module`.
+        let sched_setattr_nr =
+            seccomp::resolve_syscall_name("sched_setattr").expect("resolve sched_setattr");
+        assert!(
+            !cfg.blocked_syscalls.contains(&sched_setattr_nr),
+            "SecurityConfig::default().blocked_syscalls must not mis-block sched_setattr ({sched_setattr_nr})"
+        );
+    }
 }

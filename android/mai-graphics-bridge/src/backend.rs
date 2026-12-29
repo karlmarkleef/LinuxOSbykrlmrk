@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use drm_fourcc::DrmFourcc;
-use gbm::{BufferObject, BufferObjectFlags, Device as GbmDevice, Format as GbmFormat};
+use gbm::{BufferObject, Device as GbmDevice};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode as FileMode;
-use tracing::{debug, error, info, warn};
+use tracing::{info, warn};
 
 use crate::{
     BufferConfig, BufferHandle, BufferUsage, DrmFormat, GraphicsBridgeConfig, GraphicsBridgeError,
@@ -101,10 +101,10 @@ impl DrmGbmBackend {
         if let Ok(entries) = std::fs::read_dir("/dev/dri") {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("renderD") {
-                        return Ok(path);
-                    }
+                if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && name.starts_with("renderD")
+                {
+                    return Ok(path);
                 }
             }
         }
@@ -155,7 +155,7 @@ impl DrmGbmBackend {
             format: config.format,
             size: Size::new(config.width, config.height),
             modifier: u64::from(modifier),
-            stride: stride as u32,
+            stride,
             offset: 0,
             planes,
         })
@@ -232,7 +232,7 @@ impl DrmGbmBackend {
 
         // Validate stride is at least width * bytes_per_pixel for single-plane
         let bytes_per_pixel = Self::format_bytes_per_pixel(format);
-        let min_stride = size.width as u32 * bytes_per_pixel;
+        let min_stride = size.width * bytes_per_pixel;
         // Note: stride validation is a heuristic; some drivers may use larger strides
         if modifier != 0 && modifier != u64::MAX {
             // For tiled/compressed buffers, stride may not follow the simple formula
@@ -271,7 +271,6 @@ impl DrmGbmBackend {
             DrmFormat::P010 => 2,
             DrmFormat::YUV420 => 1,
             DrmFormat::YUV422 => 2,
-            _ => 4,
         }
     }
 
@@ -318,10 +317,6 @@ impl DrmGbmBackend {
             DrmFormat::R16 => Ok(DrmFourcc::R16),
             DrmFormat::RG88 => Ok(DrmFourcc::Gr88), // Close match
             DrmFormat::RG1616 => Ok(DrmFourcc::Gr1616),
-            _ => Err(GraphicsBridgeError::FormatNotSupported(format!(
-                "Unsupported format: {:?}",
-                format
-            ))),
         }
     }
 

@@ -2,32 +2,452 @@
 
 use crate::config::{BootloaderConfig, ImageConfig, KernelConfig};
 use crate::error::{RecoveryUsbError, RecoveryUsbResult};
-use crate::filesystem;
-use anyhow::Context;
-use nix::unistd;
-use std::fs;
-use std::mem;
-use std::path::Path;
+use anyhow::{Context, anyhow};
+use sha2::{Digest, Sha256};
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use tempfile::tempdir;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tempfile::{Builder, TempDir};
 use tracing::{debug, info, warn};
+
+/// Environment override for the pre-built live rootfs squashfs. The historical
+/// default is kept for backward compatibility with existing scripts.
+pub const LIVE_SQUASHFS_ENV: &str = "MARK_LIVE_SQUASHFS";
+/// Environment override for the live kernel binary.
+pub const LIVE_KERNEL_ENV: &str = "MARK_RECOVERY_KERNEL";
+/// Environment override for the parent directory used for ISO staging.
+pub const ISO_STAGING_ROOT_ENV: &str = "MARK_ISO_STAGING_ROOT";
+/// Set to any value to preserve the staging directory after a successful build.
+pub const KEEP_ISO_STAGING_ENV: &str = "MARK_KEEP_ISO_STAGING";
+
+const DEFAULT_LIVE_SQUASHFS: &str = "/tmp/live-squashfs/airootfs.sfs";
+const DEFAULT_LIVE_KERNEL: &str = "/tmp/mark-recovery-kernel";
+/// Staging headroom for GRUB modules, initramfs, metadata and ISO build
+/// scratch files that are not part of the raw partition/squashfs payload.
+const STAGING_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+
+static COPY_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Resolve a path from an optional environment override plus a default.
+fn resolve_path(override_value: Option<OsString>, default: &str) -> PathBuf {
+    match override_value {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from(default),
+    }
+}
+
+/// Path to the pre-built live rootfs squashfs consumed by ISO packaging.
+pub fn live_squashfs_path() -> PathBuf {
+    resolve_path(std::env::var_os(LIVE_SQUASHFS_ENV), DEFAULT_LIVE_SQUASHFS)
+}
+
+/// Path to the live kernel binary consumed by ISO packaging.
+pub fn live_kernel_path() -> PathBuf {
+    resolve_path(std::env::var_os(LIVE_KERNEL_ENV), DEFAULT_LIVE_KERNEL)
+}
+
+/// Disk-backed parent directory for transient ISO staging data.
+///
+/// `/tmp` is a small tmpfs on the build host, which cannot hold the recovery
+/// partition image, the live squashfs and the staged ISO concurrently.
+fn staging_root_path() -> PathBuf {
+    if let Some(value) = std::env::var_os(ISO_STAGING_ROOT_ENV) {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    let var_tmp = PathBuf::from("/var/tmp");
+    if var_tmp.is_dir() {
+        var_tmp
+    } else {
+        std::env::temp_dir()
+    }
+}
+
+fn available_space(path: &Path) -> io::Result<u64> {
+    let stats = nix::sys::statvfs::statvfs(path)
+        .map_err(|errno| io::Error::from_raw_os_error(errno as i32))?;
+    Ok(stats.blocks_available() as u64 * stats.fragment_size() as u64)
+}
+
+/// Compute the bytes required in the staging filesystem before the build
+/// extracts the EFI partition, the recovery partition and copies the squashfs.
+fn required_staging_bytes(
+    efi_image_bytes: u64,
+    recovery_image_bytes: u64,
+    squashfs_bytes: u64,
+    kernel_bytes: u64,
+) -> u64 {
+    efi_image_bytes
+        .saturating_add(recovery_image_bytes)
+        .saturating_add(squashfs_bytes)
+        .saturating_add(kernel_bytes)
+        .saturating_add(STAGING_HEADROOM_BYTES)
+}
+
+fn check_staging_capacity(
+    root: &Path,
+    required_bytes: u64,
+    available_bytes: u64,
+) -> Result<(), String> {
+    if available_bytes < required_bytes {
+        return Err(format!(
+            "Insufficient staging space at {}: need {:.2} GiB, available {:.2} GiB. \
+             Set {}= to a disk-backed directory with at least {:.2} GiB free.",
+            root.display(),
+            required_bytes as f64 / 1_073_741_824.0,
+            available_bytes as f64 / 1_073_741_824.0,
+            ISO_STAGING_ROOT_ENV,
+            required_bytes as f64 / 1_073_741_824.0,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Sha256Digest([u8; 32]);
+
+fn sha256_hex(digest: &Sha256Digest) -> String {
+    hex::encode(digest.0)
+}
+
+/// Stream a file through SHA-256 without loading it into memory.
+fn sha256_file(path: &Path) -> anyhow::Result<Sha256Digest> {
+    let mut file = File::open(path).with_context(|| {
+        format!(
+            "Failed to open {} for checksum verification",
+            path.display()
+        )
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = file.read(&mut buffer).with_context(|| {
+            format!(
+                "Failed to read {} during checksum verification",
+                path.display()
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(Sha256Digest(hasher.finalize().into()))
+}
+
+/// Compare the hash of the bytes read from the source with the hash of the
+/// bytes actually present in the temporary destination.
+fn verify_digest(
+    expected: &Sha256Digest,
+    actual: &Sha256Digest,
+    src: &Path,
+    dst: &Path,
+) -> anyhow::Result<()> {
+    if expected != actual {
+        return Err(anyhow!(
+            "checksum mismatch after copy: source {} sha256={}, destination {} sha256={}; \
+             refusing to publish a partial or corrupted file",
+            src.display(),
+            sha256_hex(expected),
+            dst.display(),
+            sha256_hex(actual),
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a partially written temporary file unless disarmed.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            match fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => warn!(
+                    "Failed to remove partial copy {}: {}",
+                    self.path.display(),
+                    err
+                ),
+            }
+        }
+    }
+}
+
+/// Unmount a loop filesystem when dropped unless explicitly disarmed.
+///
+/// The EFI partition image is mounted to install GRUB. Without an unmount the
+/// mount survives the build, the staging directory cannot be removed, and a
+/// loop device stays attached.
+struct MountGuard {
+    path: PathBuf,
+    mounted: bool,
+}
+
+impl MountGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            mounted: true,
+        }
+    }
+
+    fn unmount(&mut self) -> RecoveryUsbResult<()> {
+        if !self.mounted {
+            return Ok(());
+        }
+        let output = Command::new("umount")
+            .arg(&self.path)
+            .output()
+            .with_context(|| format!("Failed to execute umount for {}", self.path.display()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(RecoveryUsbError::IsoCreation(format!(
+                "Failed to unmount {}: {}",
+                self.path.display(),
+                stderr
+            )));
+        }
+        self.mounted = false;
+        Ok(())
+    }
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        if self.mounted {
+            match Command::new("umount").arg(&self.path).output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => warn!(
+                    "Failed to unmount {} during cleanup: {}",
+                    self.path.display(),
+                    String::from_utf8_lossy(&output.stderr)
+                ),
+                Err(err) => warn!(
+                    "Failed to execute umount for {} during cleanup: {}",
+                    self.path.display(),
+                    err
+                ),
+            }
+        }
+    }
+}
 
 /// Create ISO image from the recovery USB image.
 /// This creates a proper hybrid ISO9660 filesystem that includes both
 /// EFI bootloader and recovery partition contents, supporting both
 /// UEFI and BIOS boot.
-pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
-    info!("Creating ISO image...");
+///
+/// The copy is streamed in fixed-size chunks (no whole-file allocation),
+/// fsynced, verified with SHA-256 against the bytes read from the source,
+/// and published with an atomic rename after the source permissions are
+/// applied. On any failure the temporary destination is removed so a
+/// partial file can never be mistaken for a valid artifact.
+pub fn robust_copy<P: AsRef<Path>, Q: AsRef<Path>>(src: P, dst: Q) -> anyhow::Result<u64> {
+    let src_path = src.as_ref();
+    let dst_path = dst.as_ref();
 
+    let src_meta = fs::metadata(src_path)
+        .with_context(|| format!("Failed to stat copy source {}", src_path.display()))?;
+    if !src_meta.is_file() {
+        return Err(anyhow!(
+            "Copy source {} is not a regular file",
+            src_path.display()
+        ));
+    }
+    let expected_len = src_meta.len();
+
+    let parent = dst_path.parent().ok_or_else(|| {
+        anyhow!(
+            "Copy destination {} has no parent directory",
+            dst_path.display()
+        )
+    })?;
+    fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "Failed to create copy destination directory {}",
+            parent.display()
+        )
+    })?;
+    let file_name = dst_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| anyhow!("Copy destination {} has no file name", dst_path.display()))?;
+
+    let sequence = COPY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(
+        ".{}.{}.{}.marktmp",
+        file_name,
+        std::process::id(),
+        sequence
+    ));
+    let mut guard = TempFileGuard::new(tmp_path.clone());
+
+    let mut src_file = File::open(src_path)
+        .with_context(|| format!("Failed to open copy source {}", src_path.display()))?;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .with_context(|| {
+            format!(
+                "Failed to create temporary copy destination {}",
+                tmp_path.display()
+            )
+        })?;
+
+    let mut hasher = Sha256::new();
+    let mut reader = BufReader::with_capacity(COPY_BUFFER_BYTES, &mut src_file);
+    let mut writer = BufWriter::with_capacity(COPY_BUFFER_BYTES, &mut dst_file);
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    let mut written: u64 = 0;
+    loop {
+        let read = reader.read(&mut buffer).with_context(|| {
+            format!(
+                "Failed to read copy source {} after {} bytes",
+                src_path.display(),
+                written
+            )
+        })?;
+        if read == 0 {
+            break;
+        }
+        writer.write_all(&buffer[..read]).with_context(|| {
+            format!(
+                "Failed to write temporary copy destination {} after {} bytes",
+                tmp_path.display(),
+                written
+            )
+        })?;
+        hasher.update(&buffer[..read]);
+        written += read as u64;
+    }
+
+    writer.flush().with_context(|| {
+        format!(
+            "Failed to flush temporary copy destination {} after {} bytes",
+            tmp_path.display(),
+            written
+        )
+    })?;
+    drop(writer);
+
+    if written != expected_len {
+        return Err(anyhow!(
+            "Short copy from {}: expected {} bytes, copied {} bytes",
+            src_path.display(),
+            expected_len,
+            written
+        ));
+    }
+
+    dst_file
+        .sync_all()
+        .with_context(|| format!("Failed to fsync temporary copy {}", tmp_path.display()))?;
+    drop(dst_file);
+
+    fs::set_permissions(
+        &tmp_path,
+        fs::Permissions::from_mode(src_meta.permissions().mode() & 0o7777),
+    )
+    .with_context(|| {
+        format!(
+            "Failed to preserve source permissions on {}",
+            tmp_path.display()
+        )
+    })?;
+
+    let source_digest = Sha256Digest(hasher.finalize().into());
+    let destination_digest = sha256_file(&tmp_path)?;
+    verify_digest(&source_digest, &destination_digest, src_path, &tmp_path)?;
+
+    fs::rename(&tmp_path, dst_path).with_context(|| {
+        format!(
+            "Failed to atomically rename {} to {}",
+            tmp_path.display(),
+            dst_path.display()
+        )
+    })?;
+    guard.disarm();
+
+    // Best-effort directory fsync so the rename itself is durable.
+    if let Ok(directory) = File::open(parent) {
+        let _ = directory.sync_all();
+    }
+
+    debug!(
+        "Copied {} bytes from {} to {} (sha256 {})",
+        written,
+        src_path.display(),
+        dst_path.display(),
+        sha256_hex(&source_digest)
+    );
+    Ok(written)
+}
+
+/// Create an ISO using the recovery image and output path implied by `config`.
+///
+/// Prefer [`create_iso_image_with_paths`] when the caller has explicit paths;
+/// this wrapper exists for backward compatibility.
+pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
     let img_path = crate::image::image_path(config);
     let iso_path = config.build_dir.join(format!("{}.iso", config.name));
+    create_iso_image_with_paths(config, &img_path, &iso_path)
+}
+
+/// Create an ISO from an explicit recovery image and write it to an explicit
+/// output path.
+///
+/// The `--image` and `--output` CLI options are routed here. Recomputing the
+/// paths from `config` would silently ignore the operator's request and could
+/// package a stale recovery image while logging the requested one.
+pub fn create_iso_image_with_paths(
+    config: &ImageConfig,
+    img_path: &Path,
+    iso_path: &Path,
+) -> RecoveryUsbResult<()> {
+    info!("Creating ISO image...");
+
+    let img_meta = fs::metadata(img_path)
+        .with_context(|| format!("Recovery image not found at {}", img_path.display()))?;
+    if !img_meta.is_file() || img_meta.len() == 0 {
+        return Err(RecoveryUsbError::IsoCreation(format!(
+            "Recovery image at {} is not a non-empty regular file",
+            img_path.display()
+        )));
+    }
+    if let Some(parent) = iso_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("Failed to create ISO output directory {}", parent.display())
+        })?;
+    }
 
     // Get partition table using sfdisk -d to calculate mount offsets.
     // This avoids losetup -P which has timing issues in WSL2 where partition
     // device nodes exist but mounts show empty directories.
     let sfdisk_output = Command::new("sfdisk")
         .arg("-d")
-        .arg(&img_path)
+        .arg(img_path)
         .output()
         .with_context(|| "Failed to run sfdisk")?;
 
@@ -101,8 +521,73 @@ pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
         recovery_start, recovery_size
     );
 
-    // Create temporary workspace for ISO staging
-    let temp_dir = tempdir().with_context(|| "Failed to create temp dir")?;
+    // Resolve configurable payload inputs before doing any expensive extraction.
+    let live_squashfs = live_squashfs_path();
+    let live_kernel = live_kernel_path();
+    let squashfs_meta = fs::metadata(&live_squashfs).with_context(|| {
+        format!(
+            "Live rootfs squashfs not found at {}. Set {}= or build the full Live \
+             Installer rootfs before ISO packaging. Refusing to create a \
+             Recovery-only ISO as a silent substitute.",
+            live_squashfs.display(),
+            LIVE_SQUASHFS_ENV
+        )
+    })?;
+    if !squashfs_meta.is_file() || squashfs_meta.len() == 0 {
+        return Err(RecoveryUsbError::IsoCreation(format!(
+            "Live rootfs squashfs at {} is not a non-empty regular file",
+            live_squashfs.display()
+        )));
+    }
+    let kernel_meta = fs::metadata(&live_kernel).with_context(|| {
+        format!(
+            "Live kernel not found at {}. Set {}= to the kernel that matches the \
+             modules inside the live squashfs.",
+            live_kernel.display(),
+            LIVE_KERNEL_ENV
+        )
+    })?;
+
+    let efi_image_bytes = efi_size.saturating_mul(512);
+    let recovery_image_bytes = recovery_size.saturating_mul(512);
+    let required_bytes = required_staging_bytes(
+        efi_image_bytes,
+        recovery_image_bytes,
+        squashfs_meta.len(),
+        kernel_meta.len(),
+    );
+
+    let staging_root = staging_root_path();
+    fs::create_dir_all(&staging_root)
+        .with_context(|| format!("Failed to create staging root {}", staging_root.display()))?;
+    let available_bytes = available_space(&staging_root).with_context(|| {
+        format!(
+            "Failed to query free space on staging root {}",
+            staging_root.display()
+        )
+    })?;
+    if let Err(message) = check_staging_capacity(&staging_root, required_bytes, available_bytes) {
+        return Err(RecoveryUsbError::IsoCreation(message));
+    }
+    info!(
+        "ISO staging preflight: {} requires {} bytes, {} bytes available",
+        staging_root.display(),
+        required_bytes,
+        available_bytes
+    );
+
+    // Create temporary workspace for ISO staging on a disk-backed filesystem.
+    // `/tmp` is often a small tmpfs and cannot hold the recovery partition
+    // image, the live squashfs and the staged payload at the same time.
+    let temp_dir: TempDir = Builder::new()
+        .prefix("mark-iso-")
+        .tempdir_in(&staging_root)
+        .with_context(|| {
+            format!(
+                "Failed to create ISO staging directory under {}",
+                staging_root.display()
+            )
+        })?;
     let staging_dir = temp_dir.path().join("iso_staging");
     let efi_mount = temp_dir.path().join("efi");
     let recovery_mount = temp_dir.path().join("recovery");
@@ -169,28 +654,27 @@ pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
             stderr
         )));
     }
+    // Guarantee the mount is released on every exit path, including errors
+    // that occur before the ISO is written.
+    let mut efi_mount_guard = MountGuard::new(efi_mount.clone());
 
     // Install GRUB EFI bootloader on the mounted EFI partition
     install_grub_efi_on_mounted_partition(&efi_mount)?;
+    efi_mount_guard.unmount()?;
 
-    // Copy the live kernel from /tmp/ (saved during image build), then generate
-    // the live initramfs with the mkinitcpio shipped in airootfs.sfs. The
-    // kernel version must match the modules present in that rootfs.
-    info!("Copying live kernel from /tmp/...");
-    let kernel_src = std::path::Path::new("/tmp/mark-recovery-kernel");
+    // Copy the live kernel resolved during preflight, then generate the live
+    // initramfs with the mkinitcpio shipped in airootfs.sfs. The kernel
+    // version must match the modules present in that rootfs.
+    info!("Copying live kernel from {}...", live_kernel.display());
+    let kernel_src = live_kernel.as_path();
     let kernel_dst = staging_dir.join("marklinux/boot/x86_64/vmlinuz-linux");
     let initramfs_dst = staging_dir.join("marklinux/boot/x86_64/initramfs-linux.img");
 
-    if !kernel_src.exists() {
-        return Err(RecoveryUsbError::IsoCreation(
-            "Kernel not found at /tmp/mark-recovery-kernel".to_string(),
-        ));
-    }
     if let Some(parent) = kernel_dst.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
-    fs::copy(kernel_src, &kernel_dst).with_context(|| {
+    robust_copy(kernel_src, &kernel_dst).with_context(|| {
         format!(
             "Failed to copy kernel from {} to {}",
             kernel_src.display(),
@@ -202,7 +686,7 @@ pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
     let kernel_version = crate::kernel::extract_kernel_version(&kernel_dst)?;
     info!("Live ISO kernel version: {}", kernel_version);
 
-    let squashfs_src = std::path::Path::new("/tmp/live-squashfs/airootfs.sfs");
+    let squashfs_src = live_squashfs.as_path();
     crate::live_initramfs::generate_live_initramfs(squashfs_src, &kernel_version, &initramfs_dst)?;
     validate_live_initramfs(&initramfs_dst)?;
 
@@ -222,34 +706,24 @@ pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
         ));
     }
 
-    // Get recovery UUID for GRUB configuration
-    let recovery_uuid =
-        filesystem::get_filesystem_uuid(&efi_mount).unwrap_or_else(|_| "RECOVERY_UUID".to_string());
-
-    // Copy Live rootfs squashfs from /tmp/ (saved during image build)
-    let squashfs_src = std::path::Path::new("/tmp/live-squashfs/airootfs.sfs");
+    // Copy the Live rootfs squashfs resolved during preflight.
+    let squashfs_src = live_squashfs.as_path();
     let squashfs_dst = staging_dir.join("marklinux/x86_64/airootfs.sfs");
-    if squashfs_src.exists() {
-        if let Some(parent) = squashfs_dst.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-        }
-        fs::copy(squashfs_src, &squashfs_dst).with_context(|| {
-            format!(
-                "Failed to copy squashfs from {} to {}",
-                squashfs_src.display(),
-                squashfs_dst.display()
-            )
-        })?;
-        info!(
-            "✅ Live rootfs squashfs copied to staging from {}",
-            squashfs_src.display()
-        );
-    } else {
-        return Err(RecoveryUsbError::IsoCreation(
-            "Live rootfs squashfs not found at /tmp/live-squashfs/airootfs.sfs".to_string(),
-        ));
+    if let Some(parent) = squashfs_dst.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
+    robust_copy(squashfs_src, &squashfs_dst).with_context(|| {
+        format!(
+            "Failed to copy squashfs from {} to {}",
+            squashfs_src.display(),
+            squashfs_dst.display()
+        )
+    })?;
+    info!(
+        "✅ Live rootfs squashfs copied to staging from {}",
+        squashfs_src.display()
+    );
 
     // Create .disk/info file
     let disk_dir = staging_dir.join(".disk");
@@ -266,15 +740,26 @@ pub fn create_iso_image(config: &ImageConfig) -> RecoveryUsbResult<()> {
     generate_iso_grub_config(&staging_dir)?;
 
     // Create hybrid ISO using grub-mkrescue
-    create_hybrid_iso_from_staging(&staging_dir, &iso_path, config)?;
+    create_hybrid_iso_from_staging(&staging_dir, iso_path, config)?;
 
-    // Prevent temp dir cleanup so staging dir can be inspected for debugging
-    std::mem::forget(temp_dir);
+    // Clean up transient staging by default so repeated builds do not exhaust
+    // the disk. `MARK_KEEP_ISO_STAGING=1` preserves it for forensic inspection.
+    if std::env::var_os(KEEP_ISO_STAGING_ENV).is_some() {
+        let kept = temp_dir.keep();
+        info!("Preserved ISO staging directory at {}", kept.display());
+    } else {
+        let staging_path = temp_dir.path().to_path_buf();
+        drop(temp_dir);
+        info!(
+            "Removed transient ISO staging directory {}",
+            staging_path.display()
+        );
+    }
 
     info!(
         "✅ ISO image created: {} ({} MB)",
         iso_path.display(),
-        fs::metadata(&iso_path)?.len() / 1_000_000
+        fs::metadata(iso_path)?.len() / 1_000_000
     );
     Ok(())
 }
@@ -544,9 +1029,9 @@ fn create_recovery_payload(recovery_mount: &Path, staging_dir: &Path) -> Recover
     // We do NOT fall back to creating a squashfs from the recovery partition,
     // as that would produce an incomplete Recovery-only payload instead of
     // the complete Live Installer rootfs.
-    let squashfs_src = Path::new("/tmp/live-squashfs/airootfs.sfs");
+    let squashfs_src = live_squashfs_path();
     if squashfs_src.exists() {
-        fs::copy(squashfs_src, &squashfs_dst).with_context(|| {
+        robust_copy(&squashfs_src, &squashfs_dst).with_context(|| {
             format!(
                 "Failed to copy squashfs from {} to {}",
                 squashfs_src.display(),
@@ -559,7 +1044,11 @@ fn create_recovery_payload(recovery_mount: &Path, staging_dir: &Path) -> Recover
         );
     } else {
         return Err(RecoveryUsbError::IsoCreation(format!(
-            "Live rootfs squashfs not found at /tmp/live-squashfs/airootfs.sfs. The full Live Installer rootfs must be built before ISO packaging. Refusing to create a Recovery-only ISO as a silent substitute."
+            "Live rootfs squashfs not found at {}. Set {}= or build the full Live \
+             Installer rootfs before ISO packaging. Refusing to create a \
+             Recovery-only ISO as a silent substitute.",
+            squashfs_src.display(),
+            LIVE_SQUASHFS_ENV
         )));
     }
 
@@ -633,10 +1122,16 @@ fn create_hybrid_iso_from_staging(
         .arg(iso_path)
         .arg(staging_dir)
         .output()
-        .with_context(|| "Failed to execute grub-mkrescue")?;
+        .with_context(|| {
+            let _ = fs::remove_file(iso_path);
+            "Failed to execute grub-mkrescue"
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
+        // Never leave a partially written ISO behind: downstream scripts must
+        // not be able to mistake it for a complete build artifact.
+        let _ = fs::remove_file(iso_path);
         return Err(RecoveryUsbError::IsoCreation(format!(
             "grub-mkrescue failed: {}",
             stderr
@@ -652,6 +1147,7 @@ fn create_hybrid_iso_from_staging(
 
     let iso_size = fs::metadata(iso_path)?.len();
     if iso_size < 10_000_000 {
+        let _ = fs::remove_file(iso_path);
         return Err(RecoveryUsbError::IsoCreation(format!(
             "ISO too small ({} bytes), expected at least 10 MB",
             iso_size
@@ -677,7 +1173,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> RecoveryUsbResult<()> {
             fs::create_dir_all(&dst_path)?;
             copy_dir_recursive(&src_path, &dst_path)?;
         } else {
-            fs::copy(&src_path, &dst_path).with_context(|| {
+            robust_copy(&src_path, &dst_path).with_context(|| {
                 format!(
                     "Failed to copy {} to {}",
                     src_path.display(),
@@ -692,6 +1188,16 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> RecoveryUsbResult<()> {
 /// Create ISO image (hybrid mode wrapper).
 pub fn create_hybrid_iso(config: &ImageConfig) -> RecoveryUsbResult<()> {
     create_iso_image(config)
+}
+
+/// Create a hybrid (UEFI + BIOS) ISO using explicit recovery image and output
+/// paths. See [`create_iso_image_with_paths`].
+pub fn create_hybrid_iso_with_paths(
+    config: &ImageConfig,
+    img_path: &Path,
+    iso_path: &Path,
+) -> RecoveryUsbResult<()> {
+    create_iso_image_with_paths(config, img_path, iso_path)
 }
 
 #[cfg(test)]
@@ -745,5 +1251,89 @@ mod tests {
         let efi = std::fs::read_to_string(temp.path().join("EFI/BOOT/grub.cfg")).unwrap();
         assert_eq!(boot, efi);
         assert_eq!(boot, ISO_GRUB_CFG);
+    }
+
+    #[test]
+    fn digest_verification_rejects_mismatch_and_reports_both_hashes() {
+        let expected = Sha256Digest([0x11; 32]);
+        let actual = Sha256Digest([0x22; 32]);
+        let err = verify_digest(
+            &expected,
+            &actual,
+            Path::new("/src/airootfs.sfs"),
+            Path::new("/dst/.airootfs.sfs.tmp"),
+        )
+        .expect_err("mismatched digests must be rejected");
+        let message = format!("{:#}", err);
+        assert!(message.contains("checksum mismatch"), "{message}");
+        assert!(message.contains(&sha256_hex(&expected)), "{message}");
+        assert!(message.contains(&sha256_hex(&actual)), "{message}");
+        assert!(message.contains("/src/airootfs.sfs"), "{message}");
+    }
+
+    #[test]
+    fn digest_verification_accepts_equal_hashes() {
+        let digest = Sha256Digest([0x33; 32]);
+        verify_digest(&digest, &digest, Path::new("src"), Path::new("dst"))
+            .expect("equal digests must be accepted");
+    }
+
+    #[test]
+    fn staging_preflight_rejects_insufficient_space_with_actionable_message() {
+        let err = check_staging_capacity(Path::new("/tmp"), 10 * 1024 * 1024 * 1024, 1024)
+            .expect_err("insufficient space must be rejected");
+        assert!(err.contains("Insufficient staging space"), "{err}");
+        assert!(err.contains(ISO_STAGING_ROOT_ENV), "{err}");
+        assert!(err.contains("/tmp"), "{err}");
+    }
+
+    #[test]
+    fn staging_preflight_accepts_sufficient_space() {
+        check_staging_capacity(Path::new("/var/tmp"), 1024, 1024)
+            .expect("equal capacity must be accepted");
+        check_staging_capacity(Path::new("/var/tmp"), 1024, 4096)
+            .expect("excess capacity must be accepted");
+    }
+
+    #[test]
+    fn staging_requirement_includes_all_payloads_and_headroom() {
+        let required = required_staging_bytes(100, 200, 300, 400);
+        assert_eq!(required, 1000 + STAGING_HEADROOM_BYTES);
+    }
+
+    #[test]
+    fn resolve_path_prefers_non_empty_override() {
+        assert_eq!(
+            resolve_path(Some(OsString::from("/var/tmp/live.sfs")), "/tmp/live.sfs"),
+            PathBuf::from("/var/tmp/live.sfs")
+        );
+        assert_eq!(
+            resolve_path(Some(OsString::new()), "/tmp/live.sfs"),
+            PathBuf::from("/tmp/live.sfs")
+        );
+        assert_eq!(
+            resolve_path(None, "/tmp/live.sfs"),
+            PathBuf::from("/tmp/live.sfs")
+        );
+    }
+
+    #[test]
+    fn explicit_iso_paths_are_honored() {
+        let config = crate::config::RecoveryUsbConfig::default().image;
+        let err = create_iso_image_with_paths(
+            &config,
+            Path::new("/nonexistent/m4171-probe.img"),
+            Path::new("/nonexistent/m4171-probe.iso"),
+        )
+        .expect_err("missing recovery image must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("/nonexistent/m4171-probe.img"),
+            "explicit image path must be reported: {message}"
+        );
+        assert!(
+            !message.contains("build/recovery-usb"),
+            "the config default path must not be substituted: {message}"
+        );
     }
 }

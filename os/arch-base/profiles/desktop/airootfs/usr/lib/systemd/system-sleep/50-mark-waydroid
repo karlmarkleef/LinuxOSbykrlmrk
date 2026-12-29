@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# systemd-sleep hook to freeze/unfreeze the Waydroid Android container cleanly
+# across host suspend and hibernate transitions without blocking sleep.
+set -Eeuo pipefail
+
+action="${1:-}"
+
+if ! command -v lxc-info >/dev/null 2>&1 || ! command -v waydroid >/dev/null 2>&1; then
+  exit 0
+fi
+
+container_state() {
+  lxc-info -P /var/lib/waydroid/lxc -n waydroid -s 2>/dev/null | awk '/^State:/ {print $2; exit}'
+}
+
+case "$action" in
+  pre)
+    state="$(container_state)" || state=""
+    if [[ "$state" == "RUNNING" ]]; then
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 5 waydroid container freeze >/dev/null 2>&1 || :
+      else
+        waydroid container freeze >/dev/null 2>&1 || :
+      fi
+    fi
+    ;;
+  post)
+    state="$(container_state)" || state=""
+    if [[ "$state" == "FROZEN" ]]; then
+      if command -v timeout >/dev/null 2>&1; then
+        timeout 5 waydroid container unfreeze >/dev/null 2>&1 || :
+      else
+        waydroid container unfreeze >/dev/null 2>&1 || :
+      fi
+    fi
+    if [[ -e /sys/class/net/waydroid0 ]] && [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+      systemctl start --no-block mark-waydroid-net.service >/dev/null 2>&1 || :
+    fi
+    ;;
+esac
+
+exit 0

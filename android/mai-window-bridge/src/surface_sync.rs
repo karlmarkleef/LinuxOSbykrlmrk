@@ -2,21 +2,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use thiserror::Error;
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::interval;
-use tracing::{debug, error, info, warn};
-use uuid::Uuid;
+use tracing::info;
 
-use crate::{
-    AndroidSurface, DamageRegion, Size, SurfaceConfig, SurfaceId, Transform, WindowBridgeError,
-    WindowId,
-};
+use crate::{DamageRegion, Size, SurfaceId, Transform, WindowId};
 
 /// Surface synchronization configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]

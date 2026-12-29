@@ -202,7 +202,7 @@ async fn audio_format_validate_round_trip() {
     assert!(valid.validate().is_ok());
     assert_eq!(valid.frame_size(), 8); // 2 ch * 4 bytes
 
-    let mut invalid = valid.clone();
+    let mut invalid = valid;
     invalid.sample_rate = 0;
     assert!(invalid.validate().is_err());
 
