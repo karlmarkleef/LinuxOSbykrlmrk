@@ -9,7 +9,7 @@
 
 > **One system. One visual language. A wider world of compatibility.**
 
-[Overview](#-overview) · [Features](#-features) · [Roadmap](#-roadmap) · [Contributing](CONTRIBUTING.md) · [Issues](../../issues)
+[Overview](#-overview) · [Features](#-features) · [Contributing](CONTRIBUTING.md) · [Issues](../../issues)
 
 </div>
 
@@ -81,17 +81,6 @@ Compatibility is earned through testing. A roadmap item should not be interprete
 
 Technology choices may evolve as the project develops.
 
-## 🗺️ Roadmap
-
-The roadmap is a development plan, not a guarantee of release dates or feature availability.
-
-| Milestone | Main objective | Status |
-| --- | --- | --- |
-| `0.0.5_dev` | 🎨 Major desktop and UI overhaul | Planned |
-| `0.0.7_dev` | ⚡ RAM optimization, bug cleanup, remove unnecessary components | Planned |
-| `0.1.0_dev` | 🍎 XNU / macOS research and development | Future |
-| `0.1.1` | 🤖 Airi — open-source virtual assistant with a small local AI model | Future |
-| `0.2.0_dev` | 🪟 Windows compatibility and integration research | Future |
 
 ## 🖥️ Development status
 
